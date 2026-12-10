@@ -7,6 +7,7 @@
     owner: root
     group: root
     mode: "0600"
+  no_log: true
   notify: restart api
 
 - name: Deploy API systemd service
@@ -28,18 +29,6 @@
     enabled: true
     daemon_reload: true
 
-- name: Backup API database before deploy
-  become: true
-  ansible.builtin.copy:
-    src: "{{ api_deploy_dir }}/api_victorhqc_com.db"
-    dest: "{{ api_deploy_dir }}/api_victorhqc_com_bkp_{{ ansible_facts["date_time"]["iso8601_basic_short"] }}.db"
-    remote_src: true
-    owner: "{{ app_user }}"
-    group: "{{ app_group }}"
-    mode: "0640"
-  ignore_errors: true
-  tags: [deploy]
-
 - name: Upload API binary
   become: true
   ansible.builtin.copy:
@@ -56,6 +45,7 @@
   ansible.builtin.copy:
     src: "{{ project_root }}/api/api_victorhqc_com.db"
     dest: "{{ api_deploy_dir }}/api_victorhqc_com.db"
+    backup: true
     owner: "{{ app_user }}"
     group: "{{ app_group }}"
     mode: "0640"

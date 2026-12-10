@@ -204,33 +204,60 @@ routine releases. All playbooks live in `deploy/`.
 ## Requirements
 
 - [Ansible](https://docs.ansible.com/ansible/latest/installation_guide/intro_installation.html): `brew install ansible`
-- [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/): SSH proxy to the server
-- The `lattepanda` SSH alias configured in `~/.ssh/config`
+- For the tunnel server only: [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) and the `lattepanda` SSH alias in `~/.ssh/config`.
 
 ## Secrets
 
-Secrets are stored in `deploy/inventory/group_vars/all/vault.yml`, encrypted with
+Secrets are stored in `deploy/vault.yml`, encrypted with
 [Ansible Vault](https://docs.ansible.com/ansible/latest/vault_guide/index.html).
 
-First time setup:
+To edit secrets, use the vault prompt:
 
 ```sh
 cd deploy
 
-# Fill in your real values
-vi inventory/group_vars/all/vault.yml
-
-# Encrypt the file
-ansible-vault encrypt inventory/group_vars/all/vault.yml
+ansible-vault edit vault.yml
 ```
 
-To edit secrets later:
+## Temporary DigitalOcean droplet
+
+The droplet inventory uses `root@134.209.175.151` and `~/.ssh/victorhqc`. Verify the SSH host key before the first deployment.
+The droplet uses separate services and Nginx sites for this application. It shares Nginx with `bugambilias.party`.
+
+1. Use the local production catalog at `api/api_victorhqc_com.db` and the production S3 credentials in the vault.
+   The build also needs the Linux cross-compiler and the web dependencies described above.
+2. From the repository root, provision the application and test the HTTP origin:
+
+   ```sh
+   ./deploy/droplet.sh setup --ask-vault-pass
+   sh deploy/test-origin.sh 134.209.175.151
+   ```
+
+3. Keep the Cloudflare nameservers. Save the current DNS records for rollback.
+   Replace the tunnel records for `@`, `www`, and `api` with DNS-only `A` records for `134.209.175.151`.
+   Remove conflicting `AAAA` records for these names if they still point elsewhere. Leave unrelated records unchanged.
+4. Once all three names resolve to the droplet, issue the certificate with the droplet's existing Certbot account:
+
+   ```sh
+   ./deploy/droplet.sh https
+   sh deploy/test-origin.sh 134.209.175.151 https
+   curl -fsS https://victorhqc.com/ -o /dev/null
+   ```
+
+5. To use the Cloudflare proxy, enable **Full (strict)** for these hosts before you enable the proxy.
+   Keep port 80 reachable for certificate renewal. Do not select **Flexible**.
+
+For later releases, run:
 
 ```sh
-ansible-vault edit inventory/group_vars/all/vault.yml
+./deploy/droplet.sh deploy
 ```
 
-## Provision a New Machine
+The release replaces the photo catalog with the local production copy. It does not replace the droplet's analytics database.
+The first setup creates an empty analytics database. It does not recover visits from the offline server.
+To return to the tunnel, verify the old origin first. Then restore the saved DNS records and their proxy settings.
+
+## Provision the tunnel server
 
 This installs packages, creates users, sets up nginx, deploys systemd services,
 and runs the first deploy.

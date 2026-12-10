@@ -1,6 +1,14 @@
 ---
 # All tasks in this role run locally on your Mac
 
+- name: Require a populated local catalog before the build can create an empty database
+  ansible.builtin.command:
+    argv: [sqlite3, -batch, -noheader, -readonly, "{{ project_root }}/api/api_victorhqc_com.db", "SELECT COUNT(*) FROM photos"]
+  delegate_to: localhost
+  register: catalog_count
+  changed_when: false
+  failed_when: catalog_count.rc != 0 or catalog_count.stdout | int == 0
+
 - name: Install web dependencies (optional)
   ansible.builtin.command:
     cmd: ./scripts/unix/web-dependencies.sh
@@ -10,7 +18,7 @@
 
 - name: Cross-compile for Linux (musl)
   ansible.builtin.command:
-    cmd: cargo build --release --target {{ rust_target }}
+    cmd: cargo build --locked --release --target {{ rust_target }} -p api-victorhqc-com -p web-victorhqc-com
     chdir: "{{ project_root }}"
   delegate_to: localhost
   register: cargo_build

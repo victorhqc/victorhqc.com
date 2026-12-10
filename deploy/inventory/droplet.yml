@@ -1,0 +1,15 @@
+victorhqc_site:
+  hosts:
+    droplet:
+      ansible_host: 134.209.175.151
+      ansible_user: root
+      ansible_ssh_private_key_file: ~/.ssh/victorhqc
+      ansible_python_interpreter: /usr/bin/python3
+      deploy_user: root
+      app_user: victorhqc-site
+      app_group: victorhqc-site
+      public_origin: true
+      web_domains: "victorhqc.com www.victorhqc.com"
+      api_cached_photo_tags: ""
+      web_internal_api_host: "http://127.0.0.1:{{ api_port }}"
+      analytics_db_path: "{{ web_deploy_dir }}/analytics.db"

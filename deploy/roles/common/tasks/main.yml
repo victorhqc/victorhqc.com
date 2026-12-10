@@ -36,6 +36,7 @@
     name: "{{ deploy_user }}"
     groups: "{{ app_group }}"
     append: true
+  when: deploy_user != 'root'
 
 - name: Create config directory
   become: true

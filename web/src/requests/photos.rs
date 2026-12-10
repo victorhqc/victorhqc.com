@@ -6,7 +6,9 @@ use snafu::prelude::*;
 type PortfolioPhotos = get_portfolio::GetPortfolioPhotos;
 
 pub async fn get_photos_from_tag(name: &str) -> Result<Vec<PortfolioPhotos>, Error> {
-    let api_host = std::env::var("WEB_API_HOST").expect("WEB_API_HOST env variable is missing");
+    let api_host = std::env::var("WEB_INTERNAL_API_HOST")
+        .or_else(|_| std::env::var("WEB_API_HOST"))
+        .expect("WEB_INTERNAL_API_HOST or WEB_API_HOST is required");
 
     let variables = get_portfolio::Variables {
         tag: name.to_string(),
