@@ -1,0 +1,361 @@
+use core_victorhqc_com::db::migrate;
+use html5ever::tokenizer::{
+    BufferQueue, StartTag, Tag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer,
+    states::RawKind::{Rawtext, Rcdata, ScriptData},
+};
+use reqwest::{Client, Response};
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use std::{
+    cell::RefCell,
+    env::consts::EXE_SUFFIX,
+    fs::{self, File},
+    net::{Ipv4Addr, TcpListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+pub const LEGACY_SLUGS: [&str; 9] = [
+    "portfolio",
+    "street",
+    "postcards",
+    "film",
+    "mexico",
+    "berlin",
+    "japan",
+    "bikes",
+    "close-ups",
+];
+
+const WEB_BINARY: &str = env!("CARGO_BIN_EXE_web-victorhqc-com");
+const WEB_DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+pub struct Site {
+    pub client: Client,
+    pub api_url: String,
+    web: Server,
+    _api: Server,
+    _dir: TempDir,
+}
+
+impl Site {
+    pub async fn start(change: &str) -> Self {
+        let api_binary =
+            Path::new(WEB_BINARY).with_file_name(format!("api-victorhqc-com{EXE_SUFFIX}"));
+        assert!(
+            api_binary.is_file(),
+            "Missing {}. Build the API first as shown in the README.",
+            api_binary.display()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = catalog(dir.path(), change).await;
+        let analytics = database(dir.path().join("analytics.db")).await;
+        sqlx::migrate!("./migrations")
+            .run(&analytics)
+            .await
+            .unwrap();
+        analytics.close().await;
+        fs::create_dir(dir.path().join("api")).unwrap();
+
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let mut api = Server::start(
+            &api_binary,
+            dir.path(),
+            "ROCKET_PORT",
+            &[
+                ("ROCKET_ADDRESS", "127.0.0.1"),
+                ("ROCKET_DATABASE_URL", &catalog),
+                ("AWS_BUCKET_NAME", "test-photos"),
+                ("AWS_REGION", "us-east-1"),
+                ("AWS_EC2_METADATA_DISABLED", "true"),
+            ],
+        );
+        api.wait_until_ready(&client).await;
+        let mut web = Server::start(
+            Path::new(WEB_BINARY),
+            dir.path(),
+            "WEB_PORT",
+            &[
+                ("WEB_ROOT", &format!("{WEB_DIR}/")),
+                ("WEB_EMAIL", "test@example.com"),
+                ("WEB_API_HOST", &api.url),
+                ("WEB_INTERNAL_API_HOST", &api.url),
+                (
+                    "DATABASE_URL",
+                    &sqlite_url(&dir.path().join("analytics.db")),
+                ),
+            ],
+        );
+        web.wait_until_ready(&client).await;
+
+        Self {
+            client,
+            api_url: api.url.clone(),
+            web,
+            _api: api,
+            _dir: dir,
+        }
+    }
+
+    pub fn web_url(&self, path: &str) -> String {
+        format!("{}{path}", self.web.url)
+    }
+
+    pub async fn get(&self, path: &str) -> Response {
+        self.client.get(self.web_url(path)).send().await.unwrap()
+    }
+
+    pub async fn page(&self, path: &str) -> Page {
+        let response = self.get(path).await;
+        let status = response.status();
+        let html = response.text().await.unwrap();
+        assert!(status.is_success(), "{path} returned {status}: {html}");
+        Page::parse(html)
+    }
+}
+
+struct Server {
+    url: String,
+    log: PathBuf,
+    process: Child,
+}
+
+impl Server {
+    fn start(binary: &Path, dir: &Path, port_var: &str, settings: &[(&str, &str)]) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = dir.join(binary.file_name().unwrap()).with_extension("log");
+        let file = File::create(&log).unwrap();
+        let mut command = Command::new(binary);
+        command
+            .current_dir(dir)
+            .env_clear()
+            .env(port_var, port.to_string())
+            .envs(settings.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(file);
+        drop(listener);
+        let process = command.spawn().unwrap();
+
+        Self {
+            url: format!("http://127.0.0.1:{port}"),
+            log,
+            process,
+        }
+    }
+
+    async fn wait_until_ready(&mut self, client: &Client) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && self.process.try_wait().unwrap().is_none() {
+            if let Ok(response) = client
+                .get(&self.url)
+                .timeout(Duration::from_secs(1))
+                .send()
+                .await
+            {
+                let status = response.status();
+                assert!(
+                    status.is_success(),
+                    "{} returned {status}: {}",
+                    self.url,
+                    response.text().await.unwrap()
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "{} did not start:\n{}",
+            self.log.display(),
+            fs::read_to_string(&self.log).unwrap()
+        );
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn sqlite_url(path: &Path) -> String {
+    format!("sqlite:{}", path.display())
+}
+
+async fn database(path: PathBuf) -> SqlitePool {
+    SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap()
+}
+
+async fn catalog(dir: &Path, change: &str) -> String {
+    let path = dir.join("catalog.db");
+    let pool = database(path.clone()).await;
+    migrate(&pool).await.unwrap();
+    for tag in LEGACY_SLUGS.into_iter().chain(["travel", "travel-photos"]) {
+        sqlx::query("INSERT INTO tags (id, name, created_at, updated_at) VALUES (?, ?, 0, 0)")
+            .bind(tag)
+            .bind(tag)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for tag in LEGACY_SLUGS {
+        insert_photo(
+            &pool,
+            tag,
+            &format!("{tag}-later"),
+            2000,
+            "landscape",
+            false,
+        )
+        .await;
+        insert_photo(
+            &pool,
+            tag,
+            &format!("{tag}-earlier"),
+            1000,
+            "landscape",
+            false,
+        )
+        .await;
+    }
+    insert_photo(&pool, "street", "street-middle", 1500, "landscape", false).await;
+    insert_photo(
+        &pool,
+        "portfolio",
+        "portfolio-portrait",
+        1500,
+        "portrait",
+        false,
+    )
+    .await;
+    insert_photo(&pool, "travel", "travel-member", 1000, "landscape", false).await;
+    insert_photo(&pool, "travel", "travel-hidden", 500, "landscape", true).await;
+    insert_photo(
+        &pool,
+        "travel-photos",
+        "wrong-tag-member",
+        1000,
+        "landscape",
+        false,
+    )
+    .await;
+    sqlx::raw_sql(change).execute(&pool).await.unwrap();
+    pool.close().await;
+    sqlite_url(&path)
+}
+
+async fn insert_photo(
+    pool: &SqlitePool,
+    tag: &str,
+    id: &str,
+    created: i64,
+    orientation: &str,
+    deleted: bool,
+) {
+    sqlx::query(
+        "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, orientation, deleted)
+         VALUES (?, ?, ?, 'JPEG', ?, 0, ?, ?)",
+    )
+    .bind(id).bind(id).bind(format!("{id}.jpg")).bind(created).bind(orientation).bind(deleted)
+    .execute(pool).await.unwrap();
+    sqlx::query("INSERT INTO photo_tags (id, tag_id, photo_id) VALUES (?, ?, ?)")
+        .bind(id)
+        .bind(tag)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO exif_metas
+         (id, rating, iso, aperture, shutter_speed, focal_length, exposure_compensation,
+          camera_maker, lens_maker, crop_factor, camera_name, photo_id)
+         VALUES (?, 0, 100, 4, '1/125', 35, 0, 'fujifilm', 'unknown', 1.5, 'Test', ?)",
+    )
+    .bind(id)
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+pub struct Page {
+    pub html: String,
+    tags: Vec<Tag>,
+}
+
+impl Page {
+    fn parse(html: String) -> Self {
+        let input = BufferQueue::default();
+        input.push_back(html.as_str().into());
+        let tokenizer = Tokenizer::new(Tags::default(), Default::default());
+        let _ = tokenizer.feed(&input);
+        tokenizer.end();
+        Self {
+            html,
+            tags: tokenizer.sink.0.into_inner(),
+        }
+    }
+
+    pub fn attributes(&self, tag_name: &str, attribute: &str) -> Vec<&str> {
+        self.tags
+            .iter()
+            .filter(|tag| tag.name.as_ref() == tag_name)
+            .filter_map(|tag| attr(tag, attribute))
+            .collect()
+    }
+
+    pub fn class_attributes(&self, class_name: &str, attribute: &str) -> Vec<&str> {
+        self.tags
+            .iter()
+            .filter(|tag| {
+                attr(tag, "class")
+                    .is_some_and(|classes| classes.split_whitespace().any(|c| c == class_name))
+            })
+            .filter_map(|tag| attr(tag, attribute))
+            .collect()
+    }
+}
+
+fn attr<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
+    tag.attrs
+        .iter()
+        .find(|attr| attr.name.local.as_ref() == name)
+        .map(|attr| attr.value.as_ref())
+}
+
+#[derive(Default)]
+struct Tags(RefCell<Vec<Tag>>);
+
+impl TokenSink for Tags {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<Self::Handle> {
+        if let TagToken(tag) = token
+            && tag.kind == StartTag
+        {
+            let mode = match tag.name.as_ref() {
+                "script" => TokenSinkResult::RawData(ScriptData),
+                "style" => TokenSinkResult::RawData(Rawtext),
+                "title" => TokenSinkResult::RawData(Rcdata),
+                _ => TokenSinkResult::Continue,
+            };
+            self.0.borrow_mut().push(tag);
+            return mode;
+        }
+        TokenSinkResult::Continue
+    }
+}

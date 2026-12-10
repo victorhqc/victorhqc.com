@@ -5,6 +5,15 @@ enum CameraMaker {
 	CANON
 }
 
+type Collection {
+	slug: String!
+	title: String!
+	navigationPosition: Int!
+	sourceTag: String!
+	isLanding: Boolean!
+	photos(maxResults: Int): [Photo!]!
+}
+
 type ExifMeta {
 	id: ID!
 	rating: Int!
@@ -144,6 +153,7 @@ type RootQuery {
 	exifMeta(id: ID!): ExifMeta!
 	tag(name: String!): Tag!
 	fujifilmRecipes(filmSimulation: String!): [FujifilmRecipe!]!
+	collections: [Collection!]!
 }
 
 type Tag {

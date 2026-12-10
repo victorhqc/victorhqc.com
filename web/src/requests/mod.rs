@@ -1,1 +1,1 @@
-pub mod photos;
+pub mod collections;

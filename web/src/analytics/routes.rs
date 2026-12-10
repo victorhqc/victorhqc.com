@@ -3,7 +3,6 @@ use super::{
     session::Session,
     visit::Visit,
 };
-use crate::collections::Collection;
 use crate::routes::get_user_agent;
 use crate::state::AppState;
 use actix_web::{HttpRequest, HttpResponse, Responder, Result, get, web};
@@ -20,15 +19,16 @@ pub async fn register_visit(
     req: HttpRequest,
 ) -> Result<impl Responder> {
     let tx = data.analytics_sender.clone();
-    let route = Route::from_str(&info.path).ok();
     let ua = get_user_agent(&req);
-
-    if route.is_none() {
+    let Ok(route) = Route::from_str(&info.path) else {
         debug!("No route given, no analytics to register");
-
+        return Ok(HttpResponse::BadRequest().finish());
+    };
+    if let Route::Collection(slug) = &route
+        && data.prefetched.by_slug(slug).is_none()
+    {
         return Ok(HttpResponse::BadRequest().finish());
     }
-    let route = route.unwrap();
 
     let client_id = get_client_id(&req);
     let referer = get_referer(&req);
@@ -55,7 +55,7 @@ struct Info {
 pub enum Route {
     Index,
     Photography,
-    Collection(Collection),
+    Collection(String),
     Photo(String),
 }
 
@@ -63,19 +63,19 @@ impl FromStr for Route {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        if let Some(slug) = s
+            .strip_prefix("/collection/")
+            .filter(|slug| !slug.is_empty())
+        {
+            return Ok(Route::Collection(slug.to_string()));
+        }
+
         let parts: Vec<&str> = s.split("/").collect();
 
         if parts.len() > 2
             && let (Some(part), Some(id)) = (parts.get(1), parts.get(2))
         {
             return match *part {
-                "collection" => {
-                    if let Ok(c) = Collection::from_str(id) {
-                        Ok(Route::Collection(c))
-                    } else {
-                        Err(format!("Invalid route: {}", s))
-                    }
-                }
                 "photo" => Ok(Route::Photo(id.to_string())),
                 _ => Err(format!("Invalid route: {}", s)),
             };

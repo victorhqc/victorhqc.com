@@ -40,7 +40,7 @@
   <section class="portfolio__side-section">
     <h1>Photography Portfolio</h1>
     <p>Welcome to my photography portfolio. Here are some collections I've taken in the past 2 years or so.</p>
-    {{ m::portfolio_menu(collections=available_collections) }}
+    {{ m::portfolio_menu(collections=available_collections, active=collection_route.name) }}
   </section>
   <section class="portfolio__photos-section">
   {% include "_ajax/one_photo.html" %}

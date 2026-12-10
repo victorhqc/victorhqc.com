@@ -5,7 +5,7 @@ use graphql_client::GraphQLQuery;
 #[derive(GraphQLQuery)]
 #[graphql(
     schema_path = "../api/schema.gql",
-    query_path = "src/gql/queries/get-portfolio.graphql",
+    query_path = "src/gql/queries/get-collections.graphql",
     response_derives = "Debug, Clone, Serialize, PartialEq"
 )]
-pub struct GetPortfolio;
+pub struct GetCollections;

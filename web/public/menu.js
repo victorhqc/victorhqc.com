@@ -4,22 +4,7 @@
   const menu = document.querySelector(".portfolio-menu");
   if (!menu) return;
 
-  setInitialActive();
   initMenu();
-
-  function setInitialActive() {
-    const routeMatches = [
-      ...window.location.pathname.matchAll(/\/photography\/([a-z]+)/gi),
-    ];
-
-    const collection =
-      routeMatches.length > 0 ? routeMatches[0][1] : "portfolio";
-
-    const active = menu.querySelector(`[data-collection="${collection}"]`);
-    if (!active) return;
-
-    active.classList.add(ACTIVE);
-  }
 
   function initMenu() {
     const elements = menu.querySelectorAll("li");
