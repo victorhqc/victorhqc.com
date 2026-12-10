@@ -1,0 +1,293 @@
+use core_victorhqc_com::{
+    db::migrate,
+    sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
+};
+use serde_json::{Value, json};
+use std::{
+    io::ErrorKind,
+    net::Ipv4Addr,
+    process::{Command, Output, Stdio},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, time::timeout};
+
+struct Catalog {
+    dir: TempDir,
+    db_url: String,
+    pool: SqlitePool,
+}
+
+impl Catalog {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let db_url = format!("sqlite:{}", path.display());
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::raw_sql(
+            "DELETE FROM collections;
+             INSERT INTO collections (slug, title, source_tag, navigation_position, is_landing)
+             VALUES ('portfolio', 'Portfolio', 'portfolio', 0, TRUE);
+             INSERT INTO tags (id, name, created_at, updated_at, deleted) VALUES
+                 ('tag-travel', 'travel', 0, 0, FALSE), ('tag-retired', 'retired', 0, 0, TRUE);
+             INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+             VALUES ('photo-1', 'A photo', 'photo.jpg', 'JPEG', 0, 0);
+             INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link-1', 'tag-travel', 'photo-1');",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        Self { dir, db_url, pool }
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cli-victorhqc-com"));
+        command
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("DATABASE_URL", &self.db_url)
+            .stdin(Stdio::null())
+            .args(args);
+        command
+    }
+
+    fn create_command(&self, title: &str, slug: &str, tag: &str, position: &str) -> Command {
+        self.command(&[
+            "collection",
+            "create",
+            "--title",
+            title,
+            "--slug",
+            slug,
+            "--source-tag",
+            tag,
+            "--position",
+            position,
+        ])
+    }
+
+    fn create(&self, title: &str, slug: &str, tag: &str, position: &str) -> Output {
+        self.create_command(title, slug, tag, position)
+            .output()
+            .unwrap()
+    }
+
+    fn list(&self) -> Value {
+        let output = self.command(&["collection", "list"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_second_invocation_sees_a_new_collection_at_the_last_position_without_credentials() {
+    let catalog = Catalog::new().await;
+    let output = catalog.create("Travel Photos", "travel-photos", "travel", "1");
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+
+    let collections = catalog.list();
+    assert_eq!(
+        collections,
+        json!([
+            {
+                "title": "Portfolio", "slug": "portfolio", "source_tag": "portfolio",
+                "navigation_position": 0, "is_landing": true
+            },
+            {
+                "title": "Travel Photos", "slug": "travel-photos", "source_tag": "travel",
+                "navigation_position": 1, "is_landing": false
+            }
+        ])
+    );
+    catalog.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_second_invocation_sees_a_new_collection_without_an_s3_connection() {
+    let catalog = Catalog::new().await;
+    assert_no_s3_contact(
+        "create",
+        catalog.create_command("Travel Photos", "travel-photos", "travel", "1"),
+    )
+    .await;
+    let output = assert_no_s3_contact("list", catalog.command(&["collection", "list"])).await;
+    let collections: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(collections[1]["slug"], "travel-photos");
+    catalog.pool.close().await;
+}
+
+async fn assert_no_s3_contact(action: &str, command: Command) -> Output {
+    let s3 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let endpoint = format!("http://{}", s3.local_addr().unwrap());
+    let mut command = tokio::process::Command::from(command);
+    command
+        .env("AWS_ENDPOINT_URL", &endpoint)
+        .env("AWS_ENDPOINT_URL_S3", &endpoint)
+        .env("AWS_BUCKET_NAME", "collection-test-bucket")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ACCESS_KEY_ID", "test-access-key")
+        .env("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env("AWS_MAX_ATTEMPTS", "1")
+        .kill_on_drop(true);
+
+    let (output, contacted_s3) = timeout(Duration::from_secs(10), async {
+        let output = command.output();
+        tokio::pin!(output);
+        let mut contacted_s3 = false;
+        let output = loop {
+            tokio::select! {
+                connection = s3.accept() => {
+                    drop(connection.unwrap());
+                    contacted_s3 = true;
+                }
+                result = &mut output => break result.unwrap(),
+            }
+        };
+        // A connection can enter the accept queue before the child exit wins the select.
+        let contacted_s3 = match s3.into_std().unwrap().accept() {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => contacted_s3,
+            Err(error) => panic!("Failed to inspect the S3 listener: {error}"),
+        };
+        (output, contacted_s3)
+    })
+    .await
+    .unwrap_or_else(|_| panic!("collection {action} did not exit"));
+
+    assert!(
+        !contacted_s3,
+        "collection {action} connected to S3: {output:?}"
+    );
+    assert!(output.status.success(), "{output:?}");
+    output
+}
+
+#[tokio::test]
+async fn creating_at_an_occupied_position_inserts_rather_than_replaces_in_the_middle() {
+    let catalog = Catalog::new().await;
+    sqlx::query(
+        "INSERT INTO collections (slug, title, source_tag, navigation_position)
+         VALUES ('street', 'Street', 'street', 1), ('film', 'Film', 'film', 2)",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+
+    let output = catalog.create("Travel", "travel", "travel", "1");
+    assert!(output.status.success(), "{output:?}");
+    let listed = catalog.list();
+    let navigation: Vec<_> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["title"].as_str().unwrap(),
+                row["navigation_position"].as_i64().unwrap(),
+                row["is_landing"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        navigation,
+        [
+            ("Portfolio", 0, true),
+            ("Travel", 1, false),
+            ("Street", 2, false),
+            ("Film", 3, false),
+        ],
+    );
+    catalog.pool.close().await;
+}
+
+async fn assert_create_rejected(slug: &str, tag: &str, position: &str, message: &str) {
+    let catalog = Catalog::new().await;
+    let before = catalog.list();
+
+    let output = catalog.create("Travel", slug, tag, position);
+    assert!(
+        !output.status.success(),
+        "create accepted ({slug}, {tag}, {position}): {output:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(message),
+        "{output:?}"
+    );
+    assert_eq!(catalog.list(), before);
+    let photo_tags: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT id, tag_id, photo_id FROM photo_tags")
+            .fetch_all(&catalog.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        photo_tags,
+        [("link-1".into(), "tag-travel".into(), "photo-1".into())]
+    );
+    catalog.pool.close().await;
+}
+
+#[tokio::test]
+async fn invalid_input_leaves_the_catalog_unchanged_for_an_unknown_source_tag() {
+    assert_create_rejected(
+        "travel",
+        "missing",
+        "0",
+        "No active source tag named 'missing'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_input_leaves_the_catalog_unchanged_for_a_soft_deleted_source_tag() {
+    assert_create_rejected(
+        "travel",
+        "retired",
+        "0",
+        "No active source tag named 'retired'",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_input_leaves_the_catalog_unchanged_for_an_already_used_slug() {
+    assert_create_rejected(
+        "portfolio",
+        "travel",
+        "0",
+        "Slug 'portfolio' is already in use",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_input_leaves_the_catalog_unchanged_for_a_position_below_zero() {
+    assert_create_rejected(
+        "travel",
+        "travel",
+        "-1",
+        "Navigation position -1 is out of range (expected 0..=1)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn invalid_input_leaves_the_catalog_unchanged_for_a_position_above_the_collection_count() {
+    assert_create_rejected(
+        "travel",
+        "travel",
+        "2",
+        "Navigation position 2 is out of range (expected 0..=1)",
+    )
+    .await;
+}

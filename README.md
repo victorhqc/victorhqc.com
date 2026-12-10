@@ -73,6 +73,24 @@ cargo run -p cli-victorhqc-com
 cargo run -p cli-victorhqc-com -- --help
 ```
 
+### Manage local collections
+
+Set `DATABASE_URL` to the local SQLite catalog, or set it in `.env`. Apply the
+catalog migrations to that database before the first use.
+
+```sh
+cargo build -p cli-victorhqc-com
+./target/debug/cli-victorhqc-com collection list
+./target/debug/cli-victorhqc-com collection create \
+  --title "Travel Photos" --slug travel-photos --source-tag travel --position 1
+```
+
+`collection list` writes a JSON array in navigation order. The source tag for
+`collection create` must exist and be active. Position `0` inserts first, and
+the current collection count inserts last. An occupied position shifts the
+collection at that position and all later collections one place. The landing
+collection does not change. Neither command uses S3 or publishes changes.
+
 ## API Development
 
 Run the project

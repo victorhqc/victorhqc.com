@@ -23,5 +23,8 @@ snafu.workspace = true
 tokio = { workspace = true, features = ["full"] }
 webp = "0.3.1"
 
+[dev-dependencies]
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3.9", features = ["winbase"] }

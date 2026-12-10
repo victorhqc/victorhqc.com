@@ -2,10 +2,11 @@ use super::{
     photo::{self, Photo},
     tag::{self, Tag},
 };
+use serde::Serialize;
 use snafu::prelude::*;
-use sqlx::{FromRow, SqliteConnection};
+use sqlx::{Connection, FromRow, SqliteConnection};
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, FromRow, Serialize)]
 pub struct Collection {
     pub slug: String,
     pub title: String,
@@ -15,6 +16,65 @@ pub struct Collection {
 }
 
 impl Collection {
+    /// Insert at a zero-based position. The connection must not have an active transaction.
+    pub async fn create(
+        conn: &mut SqliteConnection,
+        title: &str,
+        slug: &str,
+        source_tag: &str,
+        navigation_position: i64,
+    ) -> Result<(), Error> {
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .context(CreateSnafu)?;
+        let tag = Tag::find_by_name(&mut tx, source_tag)
+            .await
+            .map_err(|source| match source {
+                tag::db::Error::TagsNotFound { name } => Error::InactiveSourceTag { name },
+                source => Error::SourceTag { source },
+            })?;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM collections")
+            .fetch_one(&mut *tx)
+            .await
+            .context(CreateSnafu)?;
+        ensure!(
+            (0..=count).contains(&navigation_position),
+            InvalidPositionSnafu {
+                position: navigation_position,
+                count,
+            }
+        );
+
+        // SQLite checks position uniqueness after each row update.
+        for position in (navigation_position..count).rev() {
+            sqlx::query(
+                "UPDATE collections SET navigation_position = ? WHERE navigation_position = ?",
+            )
+            .bind(position + 1)
+            .bind(position)
+            .execute(&mut *tx)
+            .await
+            .context(CreateSnafu)?;
+        }
+
+        let inserted = sqlx::query(
+            "INSERT INTO collections (slug, title, source_tag, navigation_position)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(slug) DO NOTHING",
+        )
+        .bind(slug)
+        .bind(title)
+        .bind(tag.name)
+        .bind(navigation_position)
+        .execute(&mut *tx)
+        .await
+        .context(CreateSnafu)?;
+        ensure!(inserted.rows_affected() != 0, SlugInUseSnafu { slug });
+
+        tx.commit().await.context(CreateSnafu)
+    }
+
     pub async fn list(conn: &mut SqliteConnection) -> Result<Vec<Self>, Error> {
         sqlx::query_as(
             "SELECT slug, title, navigation_position, source_tag, is_landing
@@ -45,10 +105,94 @@ impl Collection {
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display("Failed to create collection: {source}"))]
+    Create { source: sqlx::Error },
+    #[snafu(display("No active source tag named '{name}'"))]
+    InactiveSourceTag { name: String },
+    #[snafu(display("Slug '{slug}' is already in use"))]
+    SlugInUse { slug: String },
+    #[snafu(display("Navigation position {position} is out of range (expected 0..={count})"))]
+    InvalidPosition { position: i64, count: i64 },
     #[snafu(display("Failed to list collections: {source}"))]
     List { source: sqlx::Error },
     #[snafu(display("Failed to look up collection source tag: {source}"))]
     SourceTag { source: tag::db::Error },
     #[snafu(display("Failed to read collection photos: {source}"))]
     Members { source: photo::db::Error },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::migrate;
+    use sqlx::{SqlitePool, sqlite::SqlitePoolOptions};
+
+    async fn catalog() -> SqlitePool {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        migrate(&pool).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        Tag::new("travel".into()).save(&mut conn).await.unwrap();
+        drop(conn);
+        pool
+    }
+
+    #[sqlx::test]
+    async fn creating_at_an_occupied_position_inserts_rather_than_replaces_at_the_front() {
+        let pool = catalog().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let before = Collection::list(&mut conn).await.unwrap();
+
+        Collection::create(&mut conn, "Travel", "travel-photos", "travel", 0)
+            .await
+            .unwrap();
+
+        let after = Collection::list(&mut conn).await.unwrap();
+        assert_eq!(after.len(), before.len() + 1);
+        assert_eq!(after[0].slug, "travel-photos");
+        assert_eq!(after[0].navigation_position, 0);
+        assert!(!after[0].is_landing);
+        for (old, shifted) in before.iter().zip(&after[1..]) {
+            assert_eq!(shifted.slug, old.slug);
+            assert_eq!(shifted.navigation_position, old.navigation_position + 1);
+            assert_eq!(shifted.is_landing, old.is_landing);
+        }
+    }
+
+    #[sqlx::test]
+    async fn creating_at_an_occupied_position_inserts_rather_than_replaces_atomically() {
+        let pool = catalog().await;
+        let mut conn = pool.acquire().await.unwrap();
+        let before = Collection::list(&mut conn).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_insert_after_shift BEFORE INSERT ON collections
+             WHEN EXISTS (
+                 SELECT 1 FROM collections
+                 WHERE navigation_position = (SELECT COUNT(*) FROM collections)
+             )
+             BEGIN SELECT RAISE(ABORT, 'test insert failed after shift'); END",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+
+        let error = Collection::create(&mut conn, "Travel", "travel-photos", "travel", 1)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("test insert failed after shift"),
+            "{error}"
+        );
+
+        let after = Collection::list(&mut conn).await.unwrap();
+        assert_eq!(after.len(), before.len());
+        for (old, current) in before.iter().zip(&after) {
+            assert_eq!(current.slug, old.slug);
+            assert_eq!(current.navigation_position, old.navigation_position);
+            assert_eq!(current.is_landing, old.is_landing);
+        }
+    }
 }
