@@ -91,6 +91,38 @@ the current collection count inserts last. An occupied position shifts the
 collection at that position and all later collections one place. The landing
 collection does not change. Neither command uses S3 or publishes changes.
 
+### Manage local collections on macOS
+
+Set `DATABASE_URL` to the same SQLite catalog that the CLI uses. The app also
+reads `.env` in the current directory when `DATABASE_URL` is not set. Apply the
+catalog migrations before you open it.
+
+```sh
+SQLX_OFFLINE=true cargo run --locked -p desktop
+```
+
+In the app, enter a title, a URL slug, and a navigation position. Select an
+active source tag. Click **Create collection** to save to the local catalog.
+Then run `collection list` with the CLI to read the same catalog. The app
+does not upload photos or publish the catalog.
+
+The app uses the first supported macOS language preference: English or Spanish
+(Mexico). If neither language is in the list, the app uses English. Both
+translations are in `desktop/locales/collections.yml`.
+
+Run the macOS collection tests from the repository root. The integration tests
+use a temporary SQLite catalog and the separately built CLI binary.
+
+The create test runs the app workflow with no AWS environment variables and a
+temporary home directory. It uses `/usr/bin/cc` to build a guard that blocks IP
+sockets and subprocess launches. The test fails on an attempt even if both
+clients list the collection.
+
+```sh
+SQLX_OFFLINE=true cargo build --locked -p cli-victorhqc-com
+SQLX_OFFLINE=true cargo test --locked -p desktop --test collections -- --include-ignored
+```
+
 ## API Development
 
 Run the project

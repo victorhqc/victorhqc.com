@@ -1,0 +1,111 @@
+_version: 2
+app_title:
+  en: Photo Collections
+  es-MX: Colecciones de fotos
+quit:
+  en: Quit
+  es-MX: Salir
+local_only:
+  en: Changes stay in this catalog until you publish it separately.
+  es-MX: Los cambios se guardan en este catálogo hasta que lo publiques por separado.
+collections:
+  en: Collections
+  es-MX: Colecciones
+empty_collections:
+  en: No collections.
+  es-MX: No hay colecciones.
+create_collection:
+  en: Create collection
+  es-MX: Crear colección
+loading:
+  en: Opening catalog…
+  es-MX: Abriendo el catálogo…
+saving:
+  en: Saving…
+  es-MX: Guardando…
+title:
+  en: Title
+  es-MX: Título
+slug:
+  en: URL slug
+  es-MX: Slug de la URL
+source_tag:
+  en: Source tag
+  es-MX: Etiqueta de origen
+choose_tag:
+  en: Choose an active tag
+  es-MX: Elige una etiqueta activa
+search_tags:
+  en: Find a tag
+  es-MX: Busca una etiqueta
+no_tag_matches:
+  en: No matching tags.
+  es-MX: No se encontraron etiquetas.
+no_active_tags:
+  en: This catalog has no active tags.
+  es-MX: Este catálogo no tiene etiquetas activas.
+position:
+  en: Navigation position
+  es-MX: Posición en la navegación
+position_help:
+  en: "0 inserts first. %{count} inserts last. An occupied position shifts later collections."
+  es-MX: "0 inserta al principio. %{count} inserta al final. Si la posición está ocupada, las colecciones siguientes se desplazan."
+collection_title:
+  en: "%{position}. %{title}"
+  es-MX: "%{position}. %{title}"
+collection_details:
+  en: "/%{slug} · Tag: %{tag}"
+  es-MX: "/%{slug} · Etiqueta: %{tag}"
+landing_collection:
+  en: Landing collection
+  es-MX: Colección inicial
+catalog_url_missing:
+  en: Set DATABASE_URL to the path of your SQLite catalog.
+  es-MX: Configura DATABASE_URL con la ruta de tu catálogo de SQLite.
+catalog_config_failed:
+  en: Could not read the catalog settings in .env.
+  es-MX: No se pudo leer la configuración del catálogo en .env.
+window_failed:
+  en: Could not open the window.
+  es-MX: No se pudo abrir la ventana.
+open_failed:
+  en: Could not open the catalog. Check the path and apply the catalog migrations.
+  es-MX: No se pudo abrir el catálogo. Revisa la ruta y aplica las migraciones del catálogo.
+save_failed:
+  en: Could not save the collection.
+  es-MX: No se pudo guardar la colección.
+list_failed:
+  en: The collection was saved, but the list could not refresh. Reopen the catalog.
+  es-MX: Se guardó la colección, pero no se pudo actualizar la lista. Vuelve a abrir el catálogo.
+required_fields:
+  en: Enter a title and URL slug.
+  es-MX: Escribe un título y un slug para la URL.
+required_tag:
+  en: Choose an active source tag.
+  es-MX: Elige una etiqueta de origen activa.
+required_position:
+  en: Enter a whole number for the navigation position.
+  es-MX: Escribe un número entero para la posición en la navegación.
+position_out_of_range:
+  en: "Enter a navigation position from 0 to %{count}."
+  es-MX: "Escribe una posición en la navegación entre 0 y %{count}."
+slug_in_use:
+  en: This URL slug is already in use.
+  es-MX: Este slug de la URL ya está en uso.
+inactive_tag:
+  en: This source tag is no longer active.
+  es-MX: Esta etiqueta de origen ya no está activa.
+gpui_component:
+  Input:
+    Cut:
+      en: Cut
+      es-MX: Cortar
+    Copy:
+      en: Copy
+      es-MX: Copiar
+    Paste:
+      en: Paste
+      es-MX: Pegar
+    Select All:
+      en: Select All
+      es-MX: Seleccionar todo

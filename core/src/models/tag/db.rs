@@ -24,6 +24,13 @@ struct DBPhotoTag {
 }
 
 impl Tag {
+    pub async fn list_active_names(conn: &mut SqliteConnection) -> Result<Vec<String>, Error> {
+        sqlx::query_scalar("SELECT name FROM tags WHERE deleted = FALSE ORDER BY name")
+            .fetch_all(conn)
+            .await
+            .context(SqlxSnafu)
+    }
+
     pub async fn find_by_name(conn: &mut SqliteConnection, name: &str) -> Result<Tag, Error> {
         let tags = find_by_names(conn, &[name]).await?;
 
