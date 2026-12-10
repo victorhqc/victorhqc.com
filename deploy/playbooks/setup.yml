@@ -9,14 +9,17 @@
 #   ansible-playbook playbooks/setup.yml --ask-vault-pass --ask-become-pass -e install_web_deps=true
 
 - name: Build locally
-  hosts: lattepanda
+  hosts: victorhqc_site
   gather_facts: false
+  tags: [build]
   roles:
     - build
 
 - name: Provision and deploy
-  hosts: lattepanda
+  hosts: victorhqc_site
   become: false
+  vars_files:
+    - "{{ deploy_secrets_file | default(playbook_dir + '/../vault.yml') }}"
   roles:
     - { role: common, tags: [common] }
     - { role: nginx, tags: [nginx] }

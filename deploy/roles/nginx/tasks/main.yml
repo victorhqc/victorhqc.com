@@ -5,24 +5,32 @@
     name: nginx
     state: present
 
-- name: Deploy API nginx config
+- name: Prepare the ACME challenge directory
   become: true
-  ansible.builtin.template:
-    src: api.victorhqc.com.conf.j2
-    dest: /etc/nginx/sites-available/api.victorhqc.com.conf
-    owner: root
-    group: root
-    mode: "0644"
-  notify: reload nginx
+  ansible.builtin.file:
+    path: /var/www/letsencrypt/.well-known/acme-challenge
+    state: directory
+    mode: "0755"
+  when: public_origin | default(false)
 
-- name: Deploy web nginx config
+- name: Check for the site certificate
+  become: true
+  ansible.builtin.stat:
+    path: /etc/letsencrypt/live/victorhqc.com/fullchain.pem
+  register: site_certificate
+  when: public_origin | default(false)
+
+- name: Deploy API and web nginx configurations
   become: true
   ansible.builtin.template:
-    src: victorhqc.com.conf.j2
-    dest: /etc/nginx/sites-available/victorhqc.com.conf
+    src: site.conf.j2
+    dest: "/etc/nginx/sites-available/{{ item.names.split()[0] }}.conf"
     owner: root
     group: root
     mode: "0644"
+  loop:
+    - { names: "{{ api_domain }}", port: "{{ api_port }}" }
+    - { names: "{{ web_domains }}", port: "{{ web_port }}" }
   notify: reload nginx
 
 - name: Enable API site
@@ -42,6 +50,7 @@
   notify: reload nginx
 
 - name: Remove default nginx site
+  when: not (public_origin | default(false))
   become: true
   ansible.builtin.file:
     path: /etc/nginx/sites-enabled/default

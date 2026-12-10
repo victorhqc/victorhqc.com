@@ -12,28 +12,17 @@
 #   ansible-playbook playbooks/deploy.yml --ask-vault-pass --ask-become-pass -e install_web_deps=true
 
 - name: Build locally
-  hosts: lattepanda
+  hosts: victorhqc_site
   gather_facts: false
   tags: [build]
   roles:
     - build
 
 - name: Deploy API and Web
-  hosts: lattepanda
+  hosts: victorhqc_site
   become: false
   tags: [deploy]
   tasks:
-    - name: Backup API database
-      become: true
-      ansible.builtin.copy:
-        src: "{{ api_deploy_dir }}/api_victorhqc_com.db"
-        dest: "{{ api_deploy_dir }}/api_victorhqc_com_bkp_{{ ansible_facts.date_time.iso8601_basic_short }}.db"
-        remote_src: true
-        owner: "{{ app_user }}"
-        group: "{{ app_group }}"
-        mode: "0640"
-      ignore_errors: true
-
     - name: Upload API binary
       become: true
       ansible.builtin.copy:
@@ -49,6 +38,7 @@
       ansible.builtin.copy:
         src: "{{ project_root }}/api/api_victorhqc_com.db"
         dest: "{{ api_deploy_dir }}/api_victorhqc_com.db"
+        backup: true
         owner: "{{ app_user }}"
         group: "{{ app_group }}"
         mode: "0640"
@@ -68,7 +58,7 @@
       become: true
       ansible.builtin.copy:
         src: "{{ project_root }}/web/web_files.zip"
-        dest: "/tmp/web_files.zip"
+        dest: "{{ web_deploy_dir }}/web_files.zip"
         mode: "0600"
 
     - name: Remove stale web assets
@@ -84,17 +74,17 @@
     - name: Extract web assets
       become: true
       ansible.builtin.unarchive:
-        src: "/tmp/web_files.zip"
+        src: "{{ web_deploy_dir }}/web_files.zip"
         dest: "{{ web_deploy_dir }}"
         remote_src: true
         owner: "{{ app_user }}"
         group: "{{ app_group }}"
       notify: restart web service
 
-    - name: Clean up web_files.zip from tmp
+    - name: Remove the uploaded archive
       become: true
       ansible.builtin.file:
-        path: "/tmp/web_files.zip"
+        path: "{{ web_deploy_dir }}/web_files.zip"
         state: absent
 
     - name: Upload regexes.yaml

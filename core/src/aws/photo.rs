@@ -28,6 +28,7 @@ impl S3 {
             .body(body)
             .send()
             .await
+            .map_err(Box::new)
             .context(UploadSnafu)
     }
 
@@ -41,6 +42,7 @@ impl S3 {
             .key(key(data))
             .send()
             .await
+            .map_err(Box::new)
             .context(DownloadSnafu)
     }
 
@@ -54,6 +56,7 @@ impl S3 {
             .key(key(data))
             .send()
             .await
+            .map_err(Box::new)
             .context(RemoveSnafu)
     }
 }
@@ -69,11 +72,17 @@ fn key((photo, size, photo_type): (&Photo, &ImageSize, &ImageType)) -> String {
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("Failed to upload file: {}", source))]
-    Upload { source: SdkError<PutObjectError> },
+    Upload {
+        source: Box<SdkError<PutObjectError>>,
+    },
 
     #[snafu(display("Failed to download file: {}", source))]
-    Download { source: SdkError<GetObjectError> },
+    Download {
+        source: Box<SdkError<GetObjectError>>,
+    },
 
     #[snafu(display("Failed to remove file: {}", source))]
-    Remove { source: SdkError<DeleteObjectError> },
+    Remove {
+        source: Box<SdkError<DeleteObjectError>>,
+    },
 }

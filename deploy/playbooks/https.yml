@@ -1,0 +1,34 @@
+---
+- name: Enable HTTPS after the DNS cutover
+  hosts: droplet
+  become: true
+  tasks:
+    - name: Install Certbot
+      ansible.builtin.apt:
+        name: certbot
+        state: present
+
+    - name: Request the certificate for the website and API
+      ansible.builtin.command:
+        argv:
+          - certbot
+          - certonly
+          - --non-interactive
+          - --webroot
+          - --webroot-path=/var/www/letsencrypt
+          - --cert-name=victorhqc.com
+          - --keep-until-expiring
+          - --domains
+          - "{{ (web_domains.split() + [api_domain]) | join(',') }}"
+          - --deploy-hook
+          - systemctl reload nginx
+
+    - name: Activate HTTPS
+      ansible.builtin.include_role:
+        name: nginx
+
+    - name: Enable certificate renewal
+      ansible.builtin.systemd:
+        name: certbot.timer
+        enabled: true
+        state: started

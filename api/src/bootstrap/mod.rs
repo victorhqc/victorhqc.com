@@ -62,7 +62,7 @@ pub fn prepare_images(state: AppState, tags: Vec<String>) -> tokio::task::JoinHa
                             Err(e) => {
                                 warn!(
                                     "Failed to download photo {} ({}): {}",
-                                    &photo.id, img_size, e
+                                    photo.id, img_size, e
                                 );
                                 return;
                             }
@@ -71,7 +71,7 @@ pub fn prepare_images(state: AppState, tags: Vec<String>) -> tokio::task::JoinHa
                         let data = match response.body.collect().await {
                             Ok(d) => d,
                             Err(e) => {
-                                warn!("Failed to stream photo {} ({}): {}", &photo.id, img_size, e);
+                                warn!("Failed to stream photo {} ({}): {}", photo.id, img_size, e);
                                 return;
                             }
                         };
@@ -83,7 +83,7 @@ pub fn prepare_images(state: AppState, tags: Vec<String>) -> tokio::task::JoinHa
                             .save(&photo.id, kind, img_size, bytes.clone())
                             .await;
 
-                        debug!("Cached photo {} in {}", &photo.id, img_size);
+                        debug!("Cached photo {} in {}", photo.id, img_size);
                     }
                 })
             })

@@ -1,4 +1,13 @@
 ---
+- name: Initialize the droplet analytics database without replacing existing visits
+  become: true
+  become_user: "{{ app_user }}"
+  ansible.builtin.command:
+    argv: [sqlite3, -bail, "{{ analytics_db_path }}"]
+    stdin: "{{ lookup('ansible.builtin.file', project_root + '/web/migrations/20250119121430_init_analytics.up.sql') }}"
+    creates: "{{ analytics_db_path }}"
+  when: analytics_db_path is defined
+
 - name: Deploy web environment file
   become: true
   ansible.builtin.template:
@@ -43,7 +52,7 @@
   become: true
   ansible.builtin.copy:
     src: "{{ project_root }}/web/web_files.zip"
-    dest: "/tmp/web_files.zip"
+    dest: "{{ web_deploy_dir }}/web_files.zip"
     mode: "0600"
   tags: [deploy]
 
@@ -61,7 +70,7 @@
 - name: Extract web assets
   become: true
   ansible.builtin.unarchive:
-    src: "/tmp/web_files.zip"
+    src: "{{ web_deploy_dir }}/web_files.zip"
     dest: "{{ web_deploy_dir }}"
     remote_src: true
     owner: "{{ app_user }}"
@@ -69,9 +78,10 @@
   notify: restart web
   tags: [deploy]
 
-- name: Clean up web_files.zip from tmp
+- name: Remove the uploaded archive
+  become: true
   ansible.builtin.file:
-    path: "/tmp/web_files.zip"
+    path: "{{ web_deploy_dir }}/web_files.zip"
     state: absent
   tags: [deploy]
 
