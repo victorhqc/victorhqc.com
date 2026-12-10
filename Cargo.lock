@@ -1407,6 +1407,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snafu",
+ "tempfile",
  "tokio",
  "webp",
  "winapi",
