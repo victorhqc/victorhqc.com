@@ -1,5 +1,6 @@
 use time::OffsetDateTime;
 
+pub mod collection;
 pub mod exif_meta;
 pub mod fujifilm;
 pub mod photo;
