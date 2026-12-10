@@ -1,4 +1,4 @@
-{% macro portfolio_menu(collections) %}
+{% macro portfolio_menu(collections, active) %}
 <div class="portfolio-menu__wrapper">
   <nav class="portfolio-menu">
     <ol>
@@ -8,9 +8,9 @@
         hx-push-url="{{ collection.path }}"
         hx-target=".portfolio__photos-section"
         data-collection="{{collection.name}}"
-        class="portfolio-menu__item"
+        class="portfolio-menu__item{% if collection.name == active %} portfolio-menu__item--active{% endif %}"
       >
-        {{ collection.name }}
+        {{ collection.title }}
       </li>
       {% endfor %}
     </ol>

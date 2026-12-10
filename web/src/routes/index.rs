@@ -1,9 +1,7 @@
 use super::context::{RenderArgs, TemplateKind, render_content};
 use super::get_user_agent;
-use crate::gql::get_portfolio::Orientation;
 use crate::{
-    analytics::routes, collections::Collection, gql::get_portfolio::GetPortfolioPhotos,
-    state::AppState,
+    analytics::routes, gql::get_collections::Orientation, prefetch::Photo, state::AppState,
 };
 use actix_web::{HttpRequest, HttpResponse, Responder, Result, get, web};
 use log::debug;
@@ -15,16 +13,15 @@ pub async fn index(data: web::Data<AppState>, req: HttpRequest) -> Result<impl R
     let ua = get_user_agent(&req);
     let mut context = Context::new();
 
-    let prefetched = &data.prefetched;
-    let portfolio_photos = prefetched.get(&Collection::Portfolio).unwrap();
+    let portfolio_photos = &data.prefetched.landing().photos;
 
     // Only landscape photos for the main stack
-    let filtered_photos: Vec<&GetPortfolioPhotos> = portfolio_photos
+    let filtered_photos: Vec<&Photo> = portfolio_photos
         .iter()
         .filter(|photo| photo.orientation == Orientation::LANDSCAPE)
         .collect();
 
-    let random_photos: Vec<&GetPortfolioPhotos> = filtered_photos
+    let random_photos: Vec<&Photo> = filtered_photos
         .choose_multiple(&mut rand::rng(), 3)
         .copied()
         .collect();

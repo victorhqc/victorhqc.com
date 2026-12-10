@@ -1,21 +1,14 @@
-use crate::gql::{GetPortfolio, get_portfolio};
+use crate::gql::{GetCollections, get_collections};
 use graphql_client::{Error as GraphQLError, GraphQLQuery, Response};
 use reqwest::Error as ReqwestError;
 use snafu::prelude::*;
 
-type PortfolioPhotos = get_portfolio::GetPortfolioPhotos;
-
-pub async fn get_photos_from_tag(name: &str) -> Result<Vec<PortfolioPhotos>, Error> {
+pub async fn get_collections() -> Result<Vec<get_collections::GetCollectionsCollections>, Error> {
     let api_host = std::env::var("WEB_INTERNAL_API_HOST")
         .or_else(|_| std::env::var("WEB_API_HOST"))
         .expect("WEB_INTERNAL_API_HOST or WEB_API_HOST is required");
 
-    let variables = get_portfolio::Variables {
-        tag: name.to_string(),
-        max: Some(50),
-    };
-
-    let request_body = GetPortfolio::build_query(variables);
+    let request_body = GetCollections::build_query(get_collections::Variables { max: Some(50) });
 
     let client = reqwest::Client::new();
     let response = client
@@ -25,7 +18,7 @@ pub async fn get_photos_from_tag(name: &str) -> Result<Vec<PortfolioPhotos>, Err
         .await
         .context(RequestSnafu)?;
 
-    let response_body: Response<get_portfolio::ResponseData> =
+    let response_body: Response<get_collections::ResponseData> =
         response.json().await.context(JsonParseSnafu)?;
 
     if let Some(errors) = response_body.errors {
@@ -33,7 +26,7 @@ pub async fn get_photos_from_tag(name: &str) -> Result<Vec<PortfolioPhotos>, Err
     }
 
     if let Some(data) = response_body.data {
-        return Ok(data.photos);
+        return Ok(data.collections);
     }
 
     Err(Error::NoData)
@@ -50,6 +43,6 @@ pub enum Error {
     #[snafu(display("No data from Request"))]
     NoData,
 
-    #[snafu(display("Failed to get portgolio photos: {:?}", errors))]
+    #[snafu(display("Failed to get collections: {:?}", errors))]
     GQLErrors { errors: Vec<GraphQLError> },
 }

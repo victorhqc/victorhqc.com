@@ -1,6 +1,3 @@
-#[macro_use]
-extern crate log;
-
 use crate::state::AppState;
 use actix_files as fs;
 use actix_web::{App, HttpServer, middleware, web};
@@ -15,7 +12,6 @@ use tokio::sync::mpsc;
 use uaparser::UserAgentParser;
 
 mod analytics;
-mod collections;
 mod gql;
 mod prefetch;
 mod requests;
@@ -106,7 +102,7 @@ async fn main() -> Result<(), Error> {
         return Err(Error::MissingTemplates);
     }
 
-    let prefetched = prefetch::fetch_photos().await.context(PrefetchSnafu)?;
+    let prefetched = prefetch::fetch_collections().await.context(PrefetchSnafu)?;
 
     info!("Booting Web in port {}", port);
 
@@ -174,7 +170,7 @@ enum Error {
     #[snafu(display("Can't read path: {}", source))]
     ReadPath { source: std::io::Error },
 
-    #[snafu(display("Failed to prefetch photos: {:?}", source))]
+    #[snafu(display("Failed to prefetch collections: {:?}", source))]
     Prefetch { source: prefetch::Error },
 
     #[snafu(display("Failed to connect to analytics db: {:?}", source))]

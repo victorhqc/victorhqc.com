@@ -1,38 +1,81 @@
-use crate::{
-    collections::{COLLECTIONS, Collection},
-    gql::get_portfolio::GetPortfolioPhotos,
-    requests,
-};
+use crate::{gql::get_collections, requests};
 use snafu::prelude::*;
-use std::collections::HashMap;
 
-pub type PrefetchedCollection = HashMap<Collection, Vec<GetPortfolioPhotos>>;
+pub type Collection = get_collections::GetCollectionsCollections;
+pub type Photo = get_collections::GetCollectionsCollectionsPhotos;
 
-/**
-Since we need to fetch the pictures to display them in the front-end, but also to know which image
-to go when navigating with the keyboard. We need to cache the GQL calls to avoid overhead.
-*/
-pub async fn fetch_photos() -> Result<PrefetchedCollection, Error> {
-    let mut prefetched: PrefetchedCollection = HashMap::new();
+#[derive(Debug, Clone)]
+pub struct PrefetchedCollections {
+    collections: Vec<Collection>,
+    landing_index: usize,
+}
 
-    for collection in COLLECTIONS {
-        let photos = requests::photos::get_photos_from_tag(collection.to_string().as_str())
-            .await
-            .context(FetchSnafu {
-                collection: collection.clone(),
-            })?;
-
-        prefetched.insert(collection.clone(), photos);
+impl PrefetchedCollections {
+    fn new(collections: Vec<Collection>) -> Result<Self, Error> {
+        let landing_index = collections
+            .iter()
+            .position(|collection| collection.is_landing)
+            .context(NoLandingCollectionSnafu)?;
+        Ok(Self {
+            collections,
+            landing_index,
+        })
     }
 
-    Ok(prefetched)
+    pub fn all(&self) -> &[Collection] {
+        &self.collections
+    }
+
+    pub fn landing(&self) -> &Collection {
+        &self.collections[self.landing_index]
+    }
+
+    pub fn by_slug(&self, slug: &str) -> Option<&Collection> {
+        self.collections
+            .iter()
+            .find(|collection| collection.slug == slug)
+    }
+}
+
+pub async fn fetch_collections() -> Result<PrefetchedCollections, Error> {
+    let collections = requests::collections::get_collections()
+        .await
+        .context(FetchSnafu)?;
+    PrefetchedCollections::new(collections)
 }
 
 #[derive(Debug, Snafu)]
 pub enum Error {
-    #[snafu(display("Failed to fetch photos from {}: {:?}", collection, source))]
+    #[snafu(display("Failed to fetch collections: {source}"))]
     Fetch {
-        source: requests::photos::Error,
-        collection: Collection,
+        source: requests::collections::Error,
     },
+    #[snafu(display("The catalog has no landing collection"))]
+    NoLandingCollection,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn collection(slug: &str, is_landing: bool) -> Collection {
+        Collection {
+            slug: slug.into(),
+            title: slug.into(),
+            is_landing,
+            photos: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn existing_public_navigation_survives_migration_landing_is_designated_not_positional() {
+        let prefetched = PrefetchedCollections::new(vec![
+            collection("first", false),
+            collection("featured", true),
+        ])
+        .unwrap();
+
+        assert_eq!(prefetched.landing().slug, "featured");
+        assert_eq!(prefetched.all()[0].slug, "first");
+    }
 }

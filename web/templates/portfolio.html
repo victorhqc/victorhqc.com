@@ -8,11 +8,12 @@
 {%block head%}
 <meta name="description" content="Victor Quiroz's Photography Portfolio.">
 
-{% set first = portfolio_photos[0] %}
-
 <meta property="og:title" content="victorhqc.com - Photography Portfolio">
 <meta property="og:description" content="Victor Quiroz's Photography Portfolio.">
-<meta property="og:image" content="{{ api_host }}/v1/images/Sm/{{ first.photo.id }}?kind=jpeg">
+{% if portfolio_photos | length > 0 %}
+{% set first = portfolio_photos[0] %}
+<meta property="og:image" content="{{ api_host }}/v1/images/Sm/{{ first.id }}?kind=jpeg">
+{% endif %}
 <meta property="og:url" content="https://victorhqc.com/photography/{{ collection_route.name }}">
 <meta property="og:type" content="website">
 {% endblock head%}
@@ -47,7 +48,7 @@
       Welcome to my photography portfolio. Here are some collections of my favorite
       photos taken in the past two years.
     </p>
-    {{ m::portfolio_menu(collections=available_collections) }}
+    {{ m::portfolio_menu(collections=available_collections, active=collection_route.name) }}
   </section>
   <section class="portfolio__photos-section">
     {% include "_ajax/portfolio_collection.html" %}

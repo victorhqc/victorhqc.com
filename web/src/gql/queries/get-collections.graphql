@@ -1,0 +1,54 @@
+query GetCollections($max: Int) {
+  collections {
+    slug
+    title
+    isLanding
+    photos(maxResults: $max) {
+      id
+      title
+      orientation
+      blurhash
+      tags {
+        id
+        name
+      }
+      exifMeta {
+        id
+        dateTaken
+        iso
+        aperture
+        shutterSpeed
+        focalLength {
+          value
+          eq35Mm
+        }
+        exposureCompensation
+        cameraMaker
+        lensMaker
+        lensName
+        cameraName
+        fujifilmRecipe {
+          id
+          filmSimulation
+          settings {
+            __typename
+            ... on FujifilmRecipeTransVSettings {
+              whiteBalance
+              dynamicRange
+              dRangePriority
+              grainEffect
+              colorChromeEffect
+              colorChromeFxBlue
+              toneCurve
+              color
+              monochromaticColor
+              sharpness
+              highIsoNoiseReduction
+              clarity
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -41,8 +41,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs"); // Re-run build if build.rs changes
     println!("cargo:rerun-if-changed={}", migrations_dir.display()); // Re-run if migrations change
 
-    if let Err(e) = fetch_file(regex_target) {
-        eprintln!("Failed to fetch the file: {}", e);
+    if let Err(e) = prepare_regexes(regex_target) {
+        eprintln!("Failed to prepare regexes.yaml: {}", e);
         std::process::exit(1);
     }
 
@@ -78,10 +78,21 @@ fn is_sqlx_offline() -> bool {
         .unwrap_or(false)
 }
 
-fn fetch_file(dest_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn prepare_regexes(dest_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-env-changed=WEB_REUSE_REGEXES");
+    if matches!(
+        std::env::var("WEB_REUSE_REGEXES").as_deref(),
+        Ok("true" | "1")
+    ) {
+        println!("cargo:rerun-if-changed={}", dest_path.display());
+        if fs::metadata(dest_path).is_ok_and(|file| file.is_file() && file.len() > 0) {
+            return Ok(());
+        }
+    }
+
     let url = "https://raw.githubusercontent.com/ua-parser/uap-core/refs/heads/master/regexes.yaml";
 
-    let response = reqwest::blocking::get(url)?.text()?;
+    let response = reqwest::blocking::get(url)?.error_for_status()?.text()?;
 
     fs::write(dest_path, response)?;
     println!("Saved regex {:?}", dest_path);

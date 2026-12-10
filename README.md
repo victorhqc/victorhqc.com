@@ -119,11 +119,32 @@ to avoid problems caused by 3rd parties as much as possible.
 ./scripts/unix/web-dependencies.sh
 ```
 
+For local development, set this variable in the shell that runs Cargo:
+
+```sh
+export WEB_REUSE_REGEXES=true
+```
+
+The web build then reuses `web/regexes.yaml` without a network request. If the
+file is missing or empty, the build downloads it. Unset the variable to fetch
+a fresh copy the next time the web build script runs.
+
 Make sure the API is running and then run the following
 
 ```sh
 # With hot reload
 bacon web
+```
+
+### Public collection tests
+
+Run these commands from the repository root. The tests start the API and website
+on loopback with temporary SQLite catalogs. The tests require the API binary, so
+the default Cargo test command does not run them. The tests do not deploy the site.
+
+```sh
+SQLX_OFFLINE=true cargo build --locked -p api-victorhqc-com
+SQLX_OFFLINE=true cargo test --locked -p web-victorhqc-com --test public_collections -- --ignored
 ```
 
 ## Database

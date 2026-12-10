@@ -1,5 +1,6 @@
 use async_graphql::MergedObject;
 
+mod collection;
 mod exif_meta;
 mod fujifilm_recipe;
 mod photo;
@@ -11,4 +12,5 @@ pub struct RootQuery(
     exif_meta::ExifMetaQuery,
     tag::TagQuery,
     fujifilm_recipe::FujifilmRecipeQuery,
+    collection::CollectionQuery,
 );
