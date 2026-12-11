@@ -3,8 +3,9 @@ use core_victorhqc_com::{
     photo::catalog::VariantMeasurements,
 };
 use gpui_kit::{
-    App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
-    base::TestSupportExt,
+    App, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement,
+    Styled,
+    base::{TestSupportExt, TestTextExt},
     component::{ActiveTheme, h_flex, label::Label, tooltip::Tooltip, v_flex},
     div,
 };
@@ -76,8 +77,10 @@ pub(super) fn table<'a>(
                 );
             match measurements {
                 Some(m) => {
-                    let exact =
-                        t!("encoded_bytes", locale = locale, bytes = m.byte_count).into_owned();
+                    let exact: SharedString =
+                        t!("encoded_bytes", locale = locale, bytes = m.byte_count)
+                            .into_owned()
+                            .into();
                     row.child(
                         Label::new(format!("{} × {} px", m.width, m.height))
                             .id("variant-dimensions")
@@ -91,7 +94,11 @@ pub(super) fn table<'a>(
                                 .aria_description(exact.clone())
                                 .child(Label::new(file_size(m.byte_count)).id("variant-size"))
                                 .tooltip(move |window, cx| {
-                                    Tooltip::new(exact.clone()).build(window, cx)
+                                    let exact = exact.clone();
+                                    Tooltip::element(move |_, _| {
+                                        exact.clone().test_text(exact.clone())
+                                    })
+                                    .build(window, cx)
                                 }),
                         ),
                     )

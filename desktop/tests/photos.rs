@@ -1,18 +1,23 @@
 #![cfg(target_os = "macos")]
 
+#[path = "support/scene.rs"]
+mod scene;
+
 use core_victorhqc_com::{
+    aws::image_size::{ImageSize, ImageType},
     db::migrate,
     photo::prepare_photo,
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
 };
 use gpui_kit::{
-    AnyWindowHandle, AppContext, TestAppContext, Window,
-    base::Root,
+    AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, TestAppContext, Window,
+    base::{Root, test_support::texts},
     component::ActiveTheme,
     px, size,
     test::{TestAppContextExt, TestWindowExt},
 };
 use image::{Rgb, RgbImage};
+use scene::SceneRecorder;
 use std::{
     env, fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
@@ -291,6 +296,107 @@ fn assert_sidebar_toggle(window: &Window, label: &str) {
     assert_eq!(toggle.label(), Some(label));
 }
 
+const SIDEBAR_CLOSE_SVG: &str = "panel-left-close.svg";
+const SIDEBAR_OPEN_SVG: &str = "panel-left-open.svg";
+const BACK_SVG: &str = "arrow-left.svg";
+
+#[test]
+fn toggle_the_sidebar_without_leaving_the_current_view_renders_the_supplied_icons() {
+    let catalog = Catalog::new();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let [close, open] = recorder.reference_icons(
+        &mut cx,
+        [
+            (
+                SIDEBAR_CLOSE_SVG,
+                include_bytes!("../assets/icons/panel-left-close.svg"),
+            ),
+            (
+                SIDEBAR_OPEN_SVG,
+                include_bytes!("../assets/icons/panel-left-open.svg"),
+            ),
+        ],
+    );
+    assert_ne!(close, open, "the supplied SVGs must paint distinct tiles");
+
+    let catalog_window = cx
+        .open_window(size(px(820.), px(620.)), |window, cx| {
+            let view = desktop::catalog_view(catalog.db_url.clone(), "en", window, cx);
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap();
+    cx.update_window(catalog_window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let check = |window: &mut Window, label, file, expected| {
+            assert_sidebar_toggle(window, label);
+            let bounds = window.within("title-bar").find("toggle-sidebar").bounds();
+            assert_eq!(
+                recorder.painted_tile(window, bounds),
+                expected,
+                "title-bar toggle labeled {label:?} must paint {file}"
+            );
+        };
+
+        check(window, "Close sidebar", SIDEBAR_CLOSE_SVG, close);
+        window.press("cmd-b", cx);
+        check(window, "Open sidebar", SIDEBAR_OPEN_SVG, open);
+        window.press("cmd-b", cx);
+        check(window, "Close sidebar", SIDEBAR_CLOSE_SVG, close);
+        window.click("toggle-sidebar", cx);
+        check(window, "Open sidebar", SIDEBAR_OPEN_SVG, open);
+        window.click("toggle-sidebar", cx);
+        check(window, "Close sidebar", SIDEBAR_CLOSE_SVG, close);
+    })
+    .unwrap();
+}
+
+fn open_recorded_photos(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindowHandle {
+    let handle = cx
+        .open_window(size(px(820.), px(620.)), |window, cx| {
+            let view = desktop::catalog_view(db_url.to_owned(), "en", window, cx);
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap()
+        .into();
+    wait_for_recorded(cx, handle, "the collection list", |window| {
+        window.try_find("add-collection").is_some()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        click_destination(window, "Photos", cx);
+    })
+    .unwrap();
+    wait_for_recorded(cx, handle, "the photo list", |window| {
+        window.try_find("new-photo").is_some()
+    });
+    handle
+}
+
+fn wait_for_recorded(
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+    description: &str,
+    mut ready: impl FnMut(&mut Window) -> bool,
+) {
+    let interval = Duration::from_millis(10);
+    let timer = cx.background_executor().clone();
+    cx.foreground_executor().clone().block_test(async {
+        for _ in 0..(Duration::from_secs(10).as_millis() / interval.as_millis()) {
+            let ready = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    ready(window)
+                })
+                .unwrap();
+            if ready {
+                return;
+            }
+            timer.timer(interval).await;
+        }
+        panic!("timed out waiting for {description}");
+    });
+}
+
 #[gpui_kit::test]
 async fn browse_fixed_width_photo_cards_in_two_columns(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
@@ -398,19 +504,44 @@ async fn reveal_the_full_photo_filename_on_hover(cx: &mut TestAppContext) {
     wait_for(handle, cx, "photo-id").await;
 }
 
-#[gpui_kit::test]
-async fn recognize_uploaded_photos_and_their_tags(cx: &mut TestAppContext) {
+#[test]
+fn recognize_uploaded_photos_and_their_tags() {
     const TEST: &str = "recognize_uploaded_photos_and_their_tags";
     if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
-        let handle = open_photos(&db_url, cx).await;
+        let recorder = SceneRecorder::default();
+        let mut cx = recorder.app();
+        let handle = open_recorded_photos(&db_url, &mut cx);
         cx.update_window(handle, |_, window, _| {
             assert_photo_tags(window, "tagged", &["film", "travel"]);
             assert_photo_tags(window, "untagged", &[]);
         })
         .unwrap();
-        for photo in ["tagged", "untagged"] {
-            wait_for_photo_image(handle, cx, photo, "thumbnail").await;
-        }
+        let fixtures = [
+            ("photo-tagged", "tagged_Sm"),
+            ("photo-untagged", "untagged_Sm"),
+        ];
+        wait_for_recorded(&mut cx, handle, "both rendered thumbnails", |window| {
+            fixtures.iter().all(|(card, _)| {
+                window
+                    .within(*card)
+                    .try_find("thumbnail")
+                    .is_some_and(|image| image.visible())
+            })
+        });
+        cx.update_window(handle, |_, window, _| {
+            for (card, object_key) in fixtures {
+                let bounds = window.within(card).find("thumbnail").bounds();
+                let jpeg = thumbnail_fixture(object_key).unwrap();
+                let decoded = image::load_from_memory(&jpeg).unwrap().into_rgba8();
+                let expected = *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2);
+                assert_eq!(
+                    recorder.painted_image_source_color(window, bounds),
+                    expected,
+                    "{card} must paint the pixels from {object_key}"
+                );
+            }
+        })
+        .unwrap();
         return;
     }
 
@@ -525,21 +656,30 @@ async fn wait_for_photo_image(
     .await;
 }
 
-#[gpui_kit::test]
-async fn return_from_an_opened_photo(cx: &mut TestAppContext) {
+#[test]
+fn return_from_an_opened_photo() {
     let catalog = Catalog::new();
     catalog.seed_legacy_photo();
-    let handle = open_photos(&catalog.db_url, cx).await;
-    click(handle, cx, "toggle-sidebar");
-    open_photo(handle, cx, "photo-1").await;
-    assert_back_to_photos(handle, cx);
+
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let [arrow] = recorder.reference_icons(
+        &mut cx,
+        [(BACK_SVG, include_bytes!("../assets/icons/arrow-left.svg"))],
+    );
+    let handle = open_recorded_photos(&catalog.db_url, &mut cx);
+    click(handle, &mut cx, "toggle-sidebar");
+    click(handle, &mut cx, "photo-photo-1");
+    wait_for_recorded(&mut cx, handle, "the opened photo", |window| {
+        window.try_find("photo-title").is_some()
+    });
+    assert_back_to_photos(handle, &mut cx, &recorder, arrow);
 
     catalog.seed("DROP TABLE photo_variant_measurements");
-    click(handle, cx, "photo-photo-1");
-    cx.wait_for(handle, Duration::from_secs(10), |window, _| {
+    click(handle, &mut cx, "photo-photo-1");
+    wait_for_recorded(&mut cx, handle, "the catalog-read error", |window| {
         window.try_find("photo-error").is_some()
-    })
-    .await;
+    });
     cx.update_window(handle, |_, window, _| {
         assert_eq!(
             window.find("photo-error").value(),
@@ -547,17 +687,32 @@ async fn return_from_an_opened_photo(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
-    assert_back_to_photos(handle, cx);
+    assert_back_to_photos(handle, &mut cx, &recorder, arrow);
 }
 
-fn assert_back_to_photos(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+fn assert_back_to_photos(
+    handle: AnyWindowHandle,
+    cx: &mut HeadlessAppContext,
+    recorder: &SceneRecorder,
+    arrow: AtlasTile,
+) {
     cx.update_window(handle, |_, window, cx| {
+        for sidebar_toggle in ["Open sidebar", "Close sidebar"] {
+            assert_sidebar_toggle(window, sidebar_toggle);
+            let back = window
+                .within("title-bar")
+                .try_find("back-to-photos")
+                .expect("an opened photo must always offer Back to photos");
+            assert!(back.visible());
+            assert_eq!(back.label(), Some("Back to photos"));
+            assert_eq!(
+                recorder.painted_tile(window, back.bounds()),
+                arrow,
+                "title-bar Back must paint {BACK_SVG} with sidebar toggle {sidebar_toggle:?}"
+            );
+            window.click("toggle-sidebar", cx);
+        }
         assert_sidebar_toggle(window, "Open sidebar");
-        let back = window
-            .try_find("back-to-photos")
-            .expect("an opened photo must always offer Back to photos");
-        assert!(back.visible());
-        assert_eq!(back.label(), Some("Back to photos"));
         window.click("back-to-photos", cx);
         assert!(window.try_find("back-to-photos").is_none());
         assert_sidebar_toggle(window, "Open sidebar");
@@ -591,7 +746,7 @@ async fn open_catalog(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle 
     handle
 }
 
-fn click(handle: AnyWindowHandle, cx: &mut TestAppContext, id: &'static str) {
+fn click(handle: AnyWindowHandle, cx: &mut impl AppContext, id: &'static str) {
     cx.update_window(handle, |_, window, cx| window.click(id, cx))
         .unwrap();
 }
@@ -646,13 +801,14 @@ async fn browse_the_catalog_offline(cx: &mut TestAppContext) {
         wait_for_photo_image(handle, cx, "photo-1", "thumbnail-unavailable").await;
         open_photo(handle, cx, "photo-1").await;
 
-        cx.update_window(handle, |_, window, _| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
             assert_eq!(window.find("photo-title").value(), Some("An older photo"));
             assert_eq!(
                 variant_labels(window, "catalog-variants"),
                 VARIANTS.map(|(_, name)| format!("{name}: not recorded"))
             );
-            assert!(window.try_find("storage-status").is_none());
+            assert_offline_detail_does_not_claim_verification(window);
             assert!(window.try_find("measurements-warning").is_some());
         })
         .unwrap();
@@ -670,6 +826,32 @@ async fn browse_the_catalog_offline(cx: &mut TestAppContext) {
     );
     assert_eq!(requests[0].method, "GET");
     assert_eq!(requests[0].key, "photo-1_Sm");
+}
+
+fn assert_offline_detail_does_not_claim_verification(window: &Window) {
+    let detail = "photos-content".into();
+    let painted = texts(window);
+    let detail_text = painted
+        .iter()
+        .filter(|text| text.visible() && !text.is_alternative() && text.path().contains(&detail))
+        .map(|text| text.text());
+    assert!(
+        detail_text.clone().any(|text| text == "not recorded"),
+        "the missing measurements must be visible in the offline detail"
+    );
+    for text in detail_text {
+        let mut previous = "";
+        for word in text
+            .split(|ch: char| !ch.is_ascii_alphabetic())
+            .filter(|word| !word.is_empty())
+        {
+            assert!(
+                !word.eq_ignore_ascii_case("verified") || previous.eq_ignore_ascii_case("not"),
+                "offline detail must not claim S3 verification: {text:?}"
+            );
+            previous = word;
+        }
+    }
 }
 
 fn source_jpeg(dir: &Path, name: &str, dimensions: (u32, u32)) -> PathBuf {
@@ -755,8 +937,8 @@ async fn reject_invalid_photo_drops_without_losing_the_draft(cx: &mut TestAppCon
 async fn inspect_the_outputs_before_transfer(cx: &mut TestAppContext) {
     if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
         let source = env::current_dir().unwrap().join("preview.jpg");
-        let expected: Vec<_> = prepare_photo(&source)
-            .unwrap()
+        let fixture = prepare_photo(&source).unwrap();
+        let expected: Vec<_> = fixture
             .variants
             .iter()
             .zip(VARIANTS)
@@ -772,7 +954,7 @@ async fn inspect_the_outputs_before_transfer(cx: &mut TestAppContext) {
             .collect();
 
         let handle = open_photos(&db_url, cx).await;
-        for replace in [false, true] {
+        for (replace, jpeg_size) in [(false, ImageSize::HdPlus), (true, ImageSize::Hd)] {
             if replace {
                 open_photo(handle, cx, "photo-1").await;
             }
@@ -795,6 +977,20 @@ async fn inspect_the_outputs_before_transfer(cx: &mut TestAppContext) {
                 assert!(window.find("transfer-photo").visible());
             })
             .unwrap();
+            let output = fixture
+                .variants
+                .iter()
+                .find(|output| {
+                    output.variant.size == jpeg_size && output.variant.kind == ImageType::Jpeg
+                })
+                .expect("fixture must produce the JPEG variant");
+            assert_prepared_size_tooltip(
+                handle,
+                cx,
+                &format!("variant-{jpeg_size}-Jpeg"),
+                output.bytes().len(),
+            )
+            .await;
             click(handle, cx, "cancel-upload");
             if !replace {
                 wait_for(handle, cx, "new-photo").await;
@@ -818,6 +1014,48 @@ async fn inspect_the_outputs_before_transfer(cx: &mut TestAppContext) {
         catalog.only_photo(),
         ("photo-1".into(), "An older photo".into(), "old.jpg".into())
     );
+}
+
+async fn assert_prepared_size_tooltip(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    variant_row: &str,
+    byte_count: usize,
+) {
+    let painted_tooltip_text = |window: &Window| {
+        let tooltip = "tooltip-popup".into();
+        texts(window)
+            .into_iter()
+            .filter(|text| {
+                text.visible() && !text.is_alternative() && text.path().contains(&tooltip)
+            })
+            .map(|text| text.text().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let expected = format!("{byte_count} bytes");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(painted_tooltip_text(window).is_empty());
+        let mut table = window.within("prepared-variants");
+        let mut row = table.within(variant_row.to_owned());
+        let file_size = row.find("variant-size");
+        assert!(
+            file_size.visible() && file_size.value().is_some_and(|size| size.ends_with(" kB")),
+            "{variant_row} must show its rounded size before hovering"
+        );
+        row.hover("variant-size", cx);
+    })
+    .unwrap();
+
+    cx.executor().timer(Duration::from_secs(2)).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            painted_tooltip_text(window),
+            [expected],
+            "hovering the rounded size for {variant_row} must show the exact encoded byte count"
+        );
+    })
+    .unwrap();
 }
 
 const PARITY_TEST: &str = "measurements_remain_available_after_upload";
