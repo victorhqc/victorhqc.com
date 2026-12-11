@@ -2,8 +2,8 @@ use crate::{
     exiftool,
     photo::{
         aws::{Error as AWSError, upload},
-        build_images::{Error as BuildImagesError, ImageProcess, finish_build, start_build},
         orientation::{self, OrientationError},
+        prepare::{Error as BuildImagesError, finish_build, start_build},
     },
     utils::{GetFujifilmError, capture, get_some_fujifilm_recipe},
 };
@@ -23,7 +23,7 @@ use core_victorhqc_com::{
 use itertools::Itertools;
 use log::{debug, trace};
 use snafu::prelude::*;
-use std::{path::Path, sync::mpsc};
+use std::path::Path;
 
 #[cfg(target_os = "windows")]
 static CAMERA: Emoji<'_, '_> = Emoji("📷", "");
@@ -54,10 +54,8 @@ pub async fn create(pool: &SqlitePool, src: &Path, s3: &S3) -> Result<(), Error>
 
     let orientation = orientation::get_orientation(src).context(OrientationSnafu)?;
 
-    let (tx, rx) = mpsc::channel::<ImageProcess>();
-
     debug!("Building Images to upload");
-    let main_handle = start_build(src, tx).context(BuildImagesSnafu)?;
+    let build = start_build(src);
 
     let title = capture(&format!(
         "{} Please, type the title for the Photograph: ",
@@ -97,14 +95,14 @@ pub async fn create(pool: &SqlitePool, src: &Path, s3: &S3) -> Result<(), Error>
     exif.save(&mut conn).await.context(SaveExifSnafu)?;
     debug!("{:?}", exif);
 
-    let buffers = finish_build(rx, main_handle).context(BuildImagesSnafu)?;
+    let prepared = finish_build(build).await.context(BuildImagesSnafu)?;
 
     let mut photo = photo;
-    photo.set_blurhash(buffers.blurhash.clone());
+    photo.set_blurhash(prepared.blurhash);
     photo.update(&mut conn).await.context(SavePhotoSnafu)?;
 
     debug!("About to upload to S3");
-    upload(&photo, s3, buffers)
+    upload(&photo, s3, prepared.variants)
         .await
         .map_err(Box::new)
         .context(UploadSnafu)?;

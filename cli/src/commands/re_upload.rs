@@ -2,8 +2,8 @@ use crate::{
     exiftool,
     photo::{
         aws::{Error as AWSError, remove, upload},
-        build_images::{Error as BuildImagesError, ImageProcess, finish_build, start_build},
         orientation::{self, OrientationError},
+        prepare::{Error as BuildImagesError, finish_build, start_build},
     },
     utils::{GetFujifilmError, get_some_fujifilm_recipe},
 };
@@ -21,7 +21,7 @@ use core_victorhqc_com::{
     models::exif_meta::from_exif::PhotographyDetailsError, sqlx::error::Error as SqlxError,
 };
 use snafu::prelude::*;
-use std::{path::Path, sync::mpsc};
+use std::path::Path;
 
 pub async fn re_upload(pool: &SqlitePool, id: String, src: &Path, s3: &S3) -> Result<(), Error> {
     let mut conn = pool.begin().await.context(DBConnectSnafu)?;
@@ -35,10 +35,8 @@ pub async fn re_upload(pool: &SqlitePool, id: String, src: &Path, s3: &S3) -> Re
 
     let orientation = orientation::get_orientation(src).context(OrientationSnafu)?;
 
-    let (tx, rx) = mpsc::channel::<ImageProcess>();
-
     debug!("Building Images to Re-upload");
-    let main_handle = start_build(src, tx).context(BuildImagesSnafu)?;
+    let build = start_build(src);
 
     photo
         .update_file(src, &orientation)
@@ -61,13 +59,15 @@ pub async fn re_upload(pool: &SqlitePool, id: String, src: &Path, s3: &S3) -> Re
     debug!("Removing Photos from AWS");
     remove(&photo, s3).await.context(RemoveSnafu)?;
 
-    let buffers = finish_build(rx, main_handle).context(BuildImagesSnafu)?;
+    let prepared = finish_build(build).await.context(BuildImagesSnafu)?;
 
-    photo.set_blurhash(buffers.blurhash.clone());
+    photo.set_blurhash(prepared.blurhash);
     photo.update(&mut conn).await.context(UpdateDbPhotoSnafu)?;
 
     debug!("About to upload to S3");
-    upload(&photo, s3, buffers).await.context(UploadSnafu)?;
+    upload(&photo, s3, prepared.variants)
+        .await
+        .context(UploadSnafu)?;
     debug!("Uploaded to S3");
 
     conn.commit().await.context(TxSnafu)?;

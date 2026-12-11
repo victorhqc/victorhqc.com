@@ -1,8 +1,9 @@
 use snafu::Snafu;
 use std::str::FromStr;
-use strum_macros::Display;
+use strum::IntoEnumIterator;
+use strum_macros::{AsRefStr, Display, EnumIter};
 
-#[derive(Debug, Display, Clone, PartialEq)]
+#[derive(Debug, AsRefStr, Display, EnumIter, Clone, PartialEq)]
 pub enum ImageSize {
     HdPlus,
     Hd,
@@ -14,17 +15,13 @@ impl FromStr for ImageSize {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "hdplus" => Ok(ImageSize::HdPlus),
-            "hd" => Ok(ImageSize::Hd),
-            "md" => Ok(ImageSize::Md),
-            "sm" => Ok(ImageSize::Sm),
-            _ => Err(Error::Invalid),
-        }
+        Self::iter()
+            .find(|size| size.as_ref().eq_ignore_ascii_case(s))
+            .ok_or(Error::Invalid)
     }
 }
 
-#[derive(Debug, Display, Clone, PartialEq)]
+#[derive(Debug, AsRefStr, Display, EnumIter, Clone, PartialEq)]
 pub enum ImageType {
     Jpeg,
     Webp,
@@ -34,12 +31,31 @@ impl FromStr for ImageType {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "jpeg" => Ok(ImageType::Jpeg),
-            "jpg" => Ok(ImageType::Jpeg),
-            "webp" => Ok(ImageType::Webp),
-            _ => Err(Error::Invalid),
+        if s.eq_ignore_ascii_case("jpg") {
+            return Ok(Self::Jpeg);
         }
+        Self::iter()
+            .find(|kind| kind.as_ref().eq_ignore_ascii_case(s))
+            .ok_or(Error::Invalid)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageVariant {
+    pub size: ImageSize,
+    pub kind: ImageType,
+}
+
+impl ImageVariant {
+    pub fn expected() -> impl Iterator<Item = Self> {
+        ImageSize::iter().flat_map(Self::for_size)
+    }
+
+    pub fn for_size(size: ImageSize) -> impl Iterator<Item = Self> {
+        ImageType::iter().map(move |kind| Self {
+            size: size.clone(),
+            kind,
+        })
     }
 }
 
