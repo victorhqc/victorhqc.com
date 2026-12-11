@@ -1,3 +1,4 @@
+use crate::app::run_in_background;
 use core_victorhqc_com::{
     models::{
         collection::{Collection, Error as CollectionError},
@@ -7,7 +8,7 @@ use core_victorhqc_com::{
 };
 use gpui_kit::{
     App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window,
     base::StyledExt,
     component::{
         ActiveTheme, Disableable,
@@ -23,8 +24,6 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 use rust_i18n::t;
-use std::{future::Future, sync::OnceLock};
-use tokio::runtime::{Builder, Runtime};
 
 gpui_kit::actions!(desktop, [CancelCreateCollection]);
 
@@ -46,7 +45,7 @@ pub fn catalog_view(
 ) -> Entity<impl Render + use<>> {
     cx.new(|cx| {
         let url = db_url.clone();
-        let load = query(cx, async move { open_catalog(&url).await });
+        let load = run_in_background(cx, async move { open_catalog(&url).await });
         cx.spawn_in(
             window,
             async move |view: gpui_kit::WeakEntity<CatalogView>, cx| {
@@ -73,6 +72,8 @@ pub fn catalog_view(
             tags: None,
             form: None,
             collections: Vec::new(),
+            photos: None,
+            show_photos: false,
             scroll: ScrollHandle::new(),
             saving: false,
             error: None,
@@ -85,18 +86,6 @@ async fn open_catalog(db_url: &str) -> gpui_kit::Result<(Vec<Collection>, Vec<St
     let collections = Collection::list(&mut conn).await?;
     let tags = Tag::list_active_names(&mut conn).await?;
     Ok((collections, tags))
-}
-
-fn query<T: Send + 'static>(
-    cx: &App,
-    operation: impl Future<Output = T> + Send + 'static,
-) -> Task<T> {
-    cx.background_spawn(async move {
-        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-        RUNTIME
-            .get_or_init(|| Builder::new_current_thread().enable_all().build().unwrap())
-            .block_on(operation)
-    })
 }
 
 #[derive(Clone)]
@@ -204,6 +193,8 @@ struct CatalogView {
     tags: Option<Vec<String>>,
     form: Option<CreateForm>,
     collections: Vec<Collection>,
+    photos: Option<Entity<crate::photos::PhotosView>>,
+    show_photos: bool,
     scroll: ScrollHandle,
     saving: bool,
     error: Option<SharedString>,
@@ -257,7 +248,7 @@ impl CatalogView {
         cx.notify();
 
         let append = matches!(&edit, CatalogEdit::Append { .. });
-        let save = query(cx, edit.save(self.db_url.clone()));
+        let save = run_in_background(cx, edit.save(self.db_url.clone()));
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -475,22 +466,59 @@ impl Render for CatalogView {
             .p_5()
             .bg(cx.theme().background)
             .child(
-                Label::new(self.text("app_title"))
-                    .id("heading")
-                    .text_2xl()
-                    .font_semibold(),
+                h_flex()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        Label::new(self.text(if self.show_photos {
+                            "photos"
+                        } else {
+                            "app_title"
+                        }))
+                        .id("heading")
+                        .text_2xl()
+                        .font_semibold(),
+                    )
+                    .child(if self.show_photos {
+                        Button::new("show-collections")
+                            .secondary()
+                            .label(self.text("collections"))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.show_photos = false;
+                                cx.notify();
+                            }))
+                    } else {
+                        Button::new("show-photos")
+                            .secondary()
+                            .label(self.text("photos"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if view.photos.is_none() {
+                                    let url = view.db_url.clone();
+                                    view.photos = Some(cx.new(|cx| {
+                                        crate::photos::PhotosView::new(url, view.locale, window, cx)
+                                    }));
+                                }
+                                view.show_photos = true;
+                                cx.notify();
+                            }))
+                    }),
             )
-            .when(self.tags.is_none() && self.error.is_none(), |this| {
-                this.child(Label::new(self.text("loading")))
-            })
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    Label::new(error)
-                        .id("catalog-error")
-                        .text_color(cx.theme().danger),
-                )
-            })
-            .when(self.tags.is_some(), |this| {
+            .when(self.show_photos, |this| this.children(self.photos.clone()))
+            .when(
+                !self.show_photos && self.tags.is_none() && self.error.is_none(),
+                |this| this.child(Label::new(self.text("loading"))),
+            )
+            .when_some(
+                self.error.clone().filter(|_| !self.show_photos),
+                |this, error| {
+                    this.child(
+                        Label::new(error)
+                            .id("catalog-error")
+                            .text_color(cx.theme().danger),
+                    )
+                },
+            )
+            .when(!self.show_photos && self.tags.is_some(), |this| {
                 this.child(self.render_collections(cx))
             })
     }

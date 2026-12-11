@@ -45,8 +45,9 @@ cp .cargo/config.toml.example .cargo/config.toml
 
 ### S3 credentials
 
-The API and CLI use the AWS SDK at runtime. A release build does not select production credentials.
-Builds and local collection commands do not need S3 credentials.
+The API, CLI, and desktop app use the AWS SDK at runtime. A release build does
+not select production credentials. Builds, catalog inspection, and collection
+edits do not need S3 credentials.
 
 **Development.** Use a profile with access only to the development bucket.
 If your AWS account uses IAM Identity Center, run these AWS CLI commands in your own terminal:
@@ -163,7 +164,7 @@ SQLX_OFFLINE=true cargo run --locked -p desktop
 4. Drag a row onto another row to move it to that position.
 5. Run `collection list` with the CLI to read the same catalog.
 
-The app does not upload photos or publish the catalog.
+Collection edits do not use S3. The app does not publish the catalog.
 
 The app uses the first supported macOS language preference: English or Spanish
 (Mexico). If neither language is in the list, the app uses English. Both
@@ -181,6 +182,35 @@ if both clients show the expected order.
 SQLX_OFFLINE=true cargo build --locked -p cli-victorhqc-com
 SQLX_OFFLINE=true cargo test --locked -p desktop --test collections -- --include-ignored
 ```
+
+### Inspect and upload photos on macOS
+
+Open **Photos** to browse the local catalog. Select a photo to see its ID and
+the expected JPEG and WebP variants. **Not recorded** means the catalog has no
+measurements for that variant. Inspection never checks S3.
+
+For uploads, use the ExifTool installation and development S3 settings
+described above. Run the app from the repository root so it can find ExifTool.
+If you set `DATABASE_URL` explicitly, set the S3 settings in the environment
+too: the app reads `.env` only when `DATABASE_URL` is unset.
+
+1. Click **New photo**, or open a photo and click **Replace photo**.
+2. Enter a title and optional comma-separated tags for a new photo. If the
+   JPEG uses a new Fujifilm recipe, enter a name for it.
+3. Click **Choose JPEG…**. Review each output's width, height, and encoded
+   byte count. Nothing is sent to S3 until you click **Upload to S3**.
+4. After upload, the catalog has the same measurements as CLI `inspect`.
+   Replacement keeps the photo's ID, title, and tags.
+
+To exercise both upload paths on macOS without a bucket or credentials:
+
+```sh
+SQLX_OFFLINE=true cargo build --locked -p cli-victorhqc-com
+SQLX_OFFLINE=true cargo test --locked -p desktop --test photos -- --include-ignored
+```
+
+The tests use temporary SQLite catalogs and a loopback S3 test target. They
+reopen the catalog without a storage target and compare the app with the CLI.
 
 ## API Development
 

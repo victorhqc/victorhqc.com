@@ -12,6 +12,7 @@ use std::{
 use strum::IntoEnumIterator;
 
 pub mod catalog;
+pub mod exiftool;
 pub mod upload;
 
 pub struct PreparedPhoto {

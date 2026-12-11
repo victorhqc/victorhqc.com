@@ -8,10 +8,8 @@ publish = false
 clap = { version = "4.5.20", features = ["derive"] }
 core-victorhqc-com.workspace = true
 dotenvy.workspace = true
-fuji.workspace = true
 image = "0.25.3"
 indicatif = "0.17.8"
-itertools = "0.13.0"
 log.workspace = true
 pretty_env_logger.workspace = true
 serde.workspace = true
@@ -21,6 +19,3 @@ tokio = { workspace = true, features = ["full"] }
 
 [dev-dependencies]
 tempfile = "3"
-
-[target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3.9", features = ["winbase"] }

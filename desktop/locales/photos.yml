@@ -1,0 +1,73 @@
+_version: 2
+photos:
+  en: Photos
+  es-MX: Fotos
+collections:
+  en: Collections
+  es-MX: Colecciones
+new_photo:
+  en: New photo
+  es-MX: Nueva foto
+no_photos:
+  en: No photos in this catalog.
+  es-MX: No hay fotos en este catálogo.
+back_to_photos:
+  en: Back to photos
+  es-MX: Volver a las fotos
+inspect_failed:
+  en: Could not read the photo from the local catalog.
+  es-MX: No se pudo leer la foto del catálogo local.
+storage_status:
+  en: Expected variants from the local catalog. S3 objects were not checked.
+  es-MX: Variantes esperadas del catálogo local. No se verificaron los objetos en S3.
+variant_not_recorded:
+  en: not recorded
+  es-MX: sin registro
+variant_measurements:
+  en: "%{width} × %{height} px · %{bytes} bytes"
+  es-MX: "%{width} × %{height} px · %{bytes} bytes"
+replace_photo:
+  en: Replace photo
+  es-MX: Reemplazar foto
+choose_photo_source:
+  en: Choose JPEG…
+  es-MX: Elegir JPEG…
+preparing_photo:
+  en: Preparing variants…
+  es-MX: Preparando variantes…
+prepare_failed:
+  en: Could not prepare the source. Check the JPEG and your ExifTool installation.
+  es-MX: No se pudo preparar el archivo de origen. Revisa el JPEG y la instalación de ExifTool.
+preview_heading:
+  en: Prepared variants
+  es-MX: Variantes preparadas
+transfer_photo:
+  en: Upload to S3
+  es-MX: Subir a S3
+upload_tags:
+  en: Tags (comma-separated, optional)
+  es-MX: Etiquetas (separadas por comas, opcionales)
+upload_recipe_name:
+  en: Name for a new Fujifilm recipe (if needed)
+  es-MX: Nombre para una receta nueva de Fujifilm (si se necesita)
+upload_title_required:
+  en: Enter a title for the new photo.
+  es-MX: Escribe un título para la foto nueva.
+upload_bucket_required:
+  en: Set AWS_BUCKET_NAME and reopen the app to upload.
+  es-MX: Configura AWS_BUCKET_NAME y vuelve a abrir la app para subir fotos.
+upload_recipe_required:
+  en: Enter a name for the new Fujifilm recipe and choose the source again.
+  es-MX: Escribe un nombre para la receta nueva de Fujifilm y vuelve a elegir el archivo.
+uploading_photo:
+  en: Uploading variants…
+  es-MX: Subiendo variantes…
+upload_complete:
+  en: Upload complete.
+  es-MX: Se completó la carga.
+upload_failed:
+  en: Upload did not complete. Check the source and your S3 settings, then choose the source again.
+  es-MX: No se completó la carga. Revisa el archivo y la configuración de S3, y vuelve a elegir el archivo.
+upload_refresh_failed:
+  en: Upload succeeded, but the catalog could not refresh. Reopen the app to inspect the photo.
+  es-MX: Se completó la carga, pero no se pudo actualizar el catálogo. Vuelve a abrir la app para revisar la foto.

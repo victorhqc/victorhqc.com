@@ -1,9 +1,10 @@
 use gpui_kit::{
-    Bounds, KeyBinding, Menu, MenuItem, SharedString, TitlebarOptions, WindowBounds, WindowOptions,
-    component as gpui_component, px, size,
+    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, SharedString, Task, TitlebarOptions,
+    WindowBounds, WindowOptions, component as gpui_component, px, size,
 };
 use rust_i18n::t;
-use std::{cell::Cell, process::ExitCode, rc::Rc};
+use std::{cell::Cell, future::Future, process::ExitCode, rc::Rc, sync::OnceLock};
+use tokio::runtime::{Builder, Runtime};
 
 gpui_kit::actions!(desktop, [Quit]);
 
@@ -80,4 +81,16 @@ fn catalog_url() -> Result<String, &'static str> {
         }
     }
     std::env::var("DATABASE_URL").map_err(|_| "catalog_url_missing")
+}
+
+pub(crate) fn run_in_background<T: Send + 'static>(
+    cx: &App,
+    operation: impl Future<Output = T> + Send + 'static,
+) -> Task<T> {
+    cx.background_spawn(async move {
+        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+        RUNTIME
+            .get_or_init(|| Builder::new_current_thread().enable_all().build().unwrap())
+            .block_on(operation)
+    })
 }

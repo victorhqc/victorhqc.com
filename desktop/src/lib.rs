@@ -2,6 +2,7 @@
 
 mod app;
 mod collections;
+mod photos;
 
 pub use app::run;
 pub use collections::catalog_view;
