@@ -1959,7 +1959,6 @@ checksum = "c3e64b0cc0439b12df2fa678eae89a1c56a529fd067a9115f7827f1fffd22b32"
 name = "cli-victorhqc-com"
 version = "1.4.1"
 dependencies = [
- "blurhash",
  "clap",
  "console",
  "core-victorhqc-com",
@@ -1976,7 +1975,6 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
- "webp",
  "winapi",
 ]
 
@@ -2253,7 +2251,9 @@ version = "1.4.1"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
+ "blurhash",
  "fuji",
+ "image",
  "log",
  "once_cell",
  "regex",
@@ -2263,8 +2263,10 @@ dependencies = [
  "sqlx",
  "strum 0.27.2",
  "strum_macros 0.27.2",
+ "tempfile",
  "time",
  "uuid",
+ "webp",
 ]
 
 [[package]]

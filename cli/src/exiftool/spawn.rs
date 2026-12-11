@@ -1,4 +1,4 @@
-use crate::utils::is_valid_extension;
+use core_victorhqc_com::photo::is_supported_source;
 use fuji::exif::{
     ExifData,
     json::{Error as JsonError, JsonValue},
@@ -13,7 +13,7 @@ use std::process::Command;
 use winapi::um::winbase::CREATE_NO_WINDOW;
 
 pub fn read_metadata(img_path: &Path) -> Result<Vec<ExifData>, Error> {
-    if !is_valid_extension(img_path) {
+    if !is_supported_source(img_path) {
         return Err(Error::Path {
             path: img_path.to_str().unwrap_or("NONE").to_string(),
         });

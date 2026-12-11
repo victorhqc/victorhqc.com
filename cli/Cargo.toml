@@ -5,7 +5,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-blurhash = "0.2.3"
 clap = { version = "4.5.20", features = ["derive"] }
 console = "0.15.8"
 core-victorhqc-com.workspace = true
@@ -21,7 +20,6 @@ serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
 tokio = { workspace = true, features = ["full"] }
-webp = "0.3.1"
 
 [dev-dependencies]
 tempfile = "3"
