@@ -125,6 +125,28 @@ collection does not change.
 The command does not prompt or change the landing collection. These commands
 do not use S3 or publish changes.
 
+### Upload and inspect local photos
+
+Apply the catalog migrations before using these commands. For uploads, configure
+ExifTool and the development S3 target as described above.
+
+```sh
+cargo run -p cli-victorhqc-com -- create --source photo.jpg --title "New photo" --tags "travel,film"
+cargo run -p cli-victorhqc-com -- re-upload --id PHOTO_ID --source replacement.jpg --non-interactive
+cargo run -p cli-victorhqc-com -- inspect --id PHOTO_ID
+```
+
+Pass `--tags ""` to create without tags. When the EXIF data contains a new
+Fujifilm recipe, pass `--recipe-name NAME` with the other non-interactive
+arguments. The existing `create --source` and `re-upload --id --source` forms
+still prompt when they need input.
+
+Both upload commands print the dimensions and byte count of each variant
+before transfer. The CLI prints the photo ID on success. `inspect` reads only
+the SQLite catalog and shows `not recorded` for missing measurements. It
+does not verify S3 objects. A failed transfer leaves the catalog unchanged,
+but it does not undo objects that S3 already accepted.
+
 ### Manage local collections on macOS
 
 Set `DATABASE_URL` to the same SQLite catalog that the CLI uses. The app also

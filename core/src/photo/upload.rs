@@ -1,0 +1,184 @@
+use super::{PreparedPhoto, PreparedVariant, catalog::VariantMeasurements};
+use crate::{
+    aws::{
+        S3,
+        image_size::{ImageSize, ImageType, ImageVariant},
+        photo::Error as StorageError,
+    },
+    models::{
+        exif_meta::{
+            CameraMaker, ExifMeta, PhotographyDetails,
+            db::Error as ExifError,
+            from_exif::{PhotographyDetailsError, TryFromExifData},
+        },
+        fujifilm::{FujifilmRecipe, db::Error as RecipeError},
+        photo::{Error as PhotoError, Photo, db::Error as PhotoDbError},
+    },
+};
+use fuji::{
+    exif::{ExifData, FromExifData},
+    recipe::FujifilmRecipeDetails,
+};
+use futures::future::join_all;
+use itertools::Itertools;
+use snafu::prelude::*;
+use sqlx::{SqliteConnection, SqlitePool};
+use std::path::{Path, PathBuf};
+
+pub struct PhotoUpload<'a> {
+    pub source: &'a Path,
+    pub exif: &'a [ExifData],
+    pub prepared: PreparedPhoto,
+}
+
+pub enum UploadTarget<'a> {
+    New { title: String, tags: Vec<String> },
+    Replace { id: &'a str },
+}
+
+pub async fn upload_photo(
+    pool: &SqlitePool,
+    storage: &S3,
+    upload: PhotoUpload<'_>,
+    target: UploadTarget<'_>,
+    recipe_name: impl FnOnce() -> Option<String>,
+) -> Result<String, Error> {
+    let PhotoUpload {
+        source,
+        exif,
+        prepared,
+    } = upload;
+    let mut tx = pool.begin().await.context(TransactionSnafu)?;
+
+    let (mut photo, new_tags) = match target {
+        UploadTarget::New { title, tags } => {
+            ensure!(
+                Photo::find_by_filename(&mut tx, source)
+                    .await
+                    .context(CatalogSnafu)?
+                    .is_none(),
+                PhotoExistsSnafu { path: source },
+            );
+            let photo = Photo::new(title, source, prepared.orientation).context(PhotoInputSnafu)?;
+            (photo, Some(tags))
+        }
+        UploadTarget::Replace { id } => {
+            let mut photo = Photo::find_by_id(&mut tx, id).await.context(CatalogSnafu)?;
+            photo
+                .update_file(source, &prepared.orientation)
+                .context(PhotoInputSnafu)?;
+            (photo, None)
+        }
+    };
+    photo.set_blurhash(prepared.blurhash);
+
+    let details = PhotographyDetails::try_from_exif(exif).context(PhotographySnafu)?;
+    let recipe = find_or_save_recipe(&mut tx, exif, details.camera_maker, recipe_name).await?;
+    let exif = ExifMeta::new(details, &photo, &recipe);
+    if let Some(tags) = new_tags {
+        photo.save(&mut tx).await.context(CatalogSnafu)?;
+        photo
+            .save_tags(&mut tx, &tags)
+            .await
+            .context(CatalogSnafu)?;
+        exif.save(&mut tx).await.context(ExifSnafu)?;
+    } else {
+        photo.update(&mut tx).await.context(CatalogSnafu)?;
+        exif.replace(&mut tx).await.context(ExifSnafu)?;
+    }
+
+    transfer_and_record(&mut tx, storage, &photo, prepared.variants).await?;
+    tx.commit().await.context(TransactionSnafu)?;
+    Ok(photo.id)
+}
+
+async fn find_or_save_recipe(
+    conn: &mut SqliteConnection,
+    data: &[ExifData],
+    maker: CameraMaker,
+    recipe_name: impl FnOnce() -> Option<String>,
+) -> Result<Option<FujifilmRecipe>, Error> {
+    if maker != CameraMaker::Fujifilm {
+        return Ok(None);
+    }
+    let Some(details) = FujifilmRecipeDetails::from_exif(data) else {
+        return Ok(None);
+    };
+    if let Some(recipe) = FujifilmRecipe::find_by_details(conn, &details)
+        .await
+        .context(RecipeSnafu)?
+    {
+        return Ok(Some(recipe));
+    }
+    let name = recipe_name().context(RecipeNameSnafu)?;
+    let recipe = FujifilmRecipe::new(name, fuji::recipe::FujifilmRecipe::new(details));
+    recipe.save(conn).await.context(RecipeSnafu)?;
+    Ok(Some(recipe))
+}
+
+async fn transfer_and_record(
+    conn: &mut SqliteConnection,
+    storage: &S3,
+    photo: &Photo,
+    variants: Vec<PreparedVariant>,
+) -> Result<(), Error> {
+    let measurements: Vec<_> = variants
+        .iter()
+        .map(|output| (output.variant.clone(), VariantMeasurements::from(output)))
+        .collect();
+
+    let mut outcome = Ok(());
+    for (_, variants) in &variants
+        .into_iter()
+        .chunk_by(|output| output.variant.size.clone())
+    {
+        let results = join_all(variants.map(|output| async move {
+            let (ImageVariant { size, kind }, bytes) = output.into_parts();
+            storage
+                .upload_to_aws_s3((photo, &size, &kind), bytes)
+                .await
+                .context(TransferSnafu { size, kind })
+        }))
+        .await;
+        for result in results {
+            outcome = outcome.and(result.map(|_| ()));
+        }
+    }
+    outcome?;
+
+    for (variant, measurement) in measurements {
+        photo
+            .save_variant_measurements(conn, &variant, measurement)
+            .await
+            .context(RecordSnafu)?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Snafu)]
+pub enum Error {
+    #[snafu(display("Failed to manage photo catalog transaction: {source}"))]
+    Transaction { source: sqlx::Error },
+    #[snafu(display("Photo with path {} already exists", path.display()))]
+    PhotoExists { path: PathBuf },
+    #[snafu(display("Invalid photo input: {source}"))]
+    PhotoInput { source: PhotoError },
+    #[snafu(display("Failed to save or find photo in the catalog: {source}"))]
+    Catalog { source: PhotoDbError },
+    #[snafu(display("Could not find the photography details from EXIF: {source}"))]
+    Photography { source: PhotographyDetailsError },
+    #[snafu(display("Failed to save the EXIF data: {source}"))]
+    Exif { source: ExifError },
+    #[snafu(display("Failed to find or save the Fujifilm recipe: {source}"))]
+    Recipe { source: RecipeError },
+    #[snafu(display("A recipe name is required for the new Fujifilm recipe"))]
+    RecipeName,
+    #[snafu(display("Failed to upload {kind} photo of type {size}: {source}"))]
+    Transfer {
+        kind: ImageType,
+        size: ImageSize,
+        source: StorageError,
+    },
+    #[snafu(display("Failed to record variant measurements: {source}"))]
+    Record { source: PhotoDbError },
+}

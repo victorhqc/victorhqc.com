@@ -12,6 +12,9 @@ use std::str::FromStr;
 use time::OffsetDateTime;
 use uuid::{Error as UuidError, Uuid};
 
+mod measurements;
+pub use measurements::VariantMeasurements;
+
 #[derive(FromRow)]
 struct DBPhoto {
     id: String,
