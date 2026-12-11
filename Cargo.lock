@@ -1960,11 +1960,9 @@ name = "cli-victorhqc-com"
 version = "1.4.1"
 dependencies = [
  "clap",
- "console",
  "core-victorhqc-com",
  "dotenvy",
  "fuji",
- "futures",
  "image",
  "indicatif",
  "itertools 0.13.0",
@@ -2253,7 +2251,9 @@ dependencies = [
  "aws-sdk-s3",
  "blurhash",
  "fuji",
+ "futures",
  "image",
+ "itertools 0.13.0",
  "log",
  "once_cell",
  "regex",

@@ -38,31 +38,51 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let mut conn = pool.acquire().await?;
             commands::collection::run(&mut conn, command).await?;
         }
-        Commands::Create { source } => {
-            let (pool, s3) = upload_resources().await?;
-            let src = Path::new(&source);
-
-            commands::create::create(&pool, src, &s3)
-                .await
-                .map_err(|e| {
-                    error!("Failed to create Image: {}", e);
-
-                    e
-                })
-                .unwrap();
+        Commands::Inspect { id } => {
+            let pool = local_catalog_pool().await?;
+            let mut conn = pool.acquire().await?;
+            commands::inspect::run(&mut conn, &id).await?;
         }
-        Commands::ReUpload { id, source } => {
+        Commands::Create {
+            source,
+            title,
+            tags,
+            recipe_name,
+        } => {
             let (pool, s3) = upload_resources().await?;
             let src = Path::new(&source);
 
-            commands::re_upload::re_upload(&pool, id, src, &s3)
-                .await
-                .map_err(|e| {
-                    error!("Failed to re-upload Image: {}", e);
+            commands::upload::run(
+                &pool,
+                src,
+                &s3,
+                commands::upload::Request::New {
+                    metadata: title.zip(tags),
+                    recipe_name,
+                },
+            )
+            .await?;
+        }
+        Commands::ReUpload {
+            id,
+            source,
+            non_interactive,
+            recipe_name,
+        } => {
+            let (pool, s3) = upload_resources().await?;
+            let src = Path::new(&source);
 
-                    e
-                })
-                .unwrap();
+            commands::upload::run(
+                &pool,
+                src,
+                &s3,
+                commands::upload::Request::Replace {
+                    id: &id,
+                    non_interactive,
+                    recipe_name,
+                },
+            )
+            .await?;
         }
         #[cfg(debug_assertions)]
         Commands::DebugCompression { source } => {
@@ -102,10 +122,24 @@ enum Commands {
         #[command(subcommand)]
         command: commands::collection::Command,
     },
+    /// Inspect expected photo variants from the local catalog.
+    Inspect {
+        #[arg(short, long)]
+        id: String,
+    },
     #[command(arg_required_else_help = true)]
     Create {
         #[arg(short, long)]
         source: String,
+        /// Photo title. Pass with --tags to create without prompts.
+        #[arg(long, requires = "tags")]
+        title: Option<String>,
+        /// Comma-separated tags. Use an empty string for no tags.
+        #[arg(long, requires = "title")]
+        tags: Option<String>,
+        /// Name to use if EXIF contains an unrecognized Fujifilm recipe.
+        #[arg(long, requires = "title")]
+        recipe_name: Option<String>,
     },
     #[command(arg_required_else_help = true)]
     ReUpload {
@@ -114,6 +148,12 @@ enum Commands {
 
         #[arg(short, long)]
         source: String,
+        /// Do not prompt for a new Fujifilm recipe name.
+        #[arg(long)]
+        non_interactive: bool,
+        /// Name to use if EXIF contains an unrecognized Fujifilm recipe.
+        #[arg(long, requires = "non_interactive")]
+        recipe_name: Option<String>,
     },
     #[cfg(debug_assertions)]
     DebugCompression {
@@ -137,7 +177,7 @@ mod tests {
     fn existing_cli_invocations_remain_compatible_for_create() {
         for flag in ["--source", "-s"] {
             let command = parse_existing(&["create", flag, "photos/new photo.jpg"]);
-            let Commands::Create { source } = command else {
+            let Commands::Create { source, .. } = command else {
                 panic!("Unexpected command: {command:?}");
             };
             assert_eq!(source, "photos/new photo.jpg");
@@ -154,7 +194,7 @@ mod tests {
                 source_flag,
                 "photos/replacement.jpg",
             ]);
-            let Commands::ReUpload { id, source } = command else {
+            let Commands::ReUpload { id, source, .. } = command else {
                 panic!("Unexpected command: {command:?}");
             };
             assert_eq!(id, "existing-photo-id");

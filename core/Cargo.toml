@@ -9,7 +9,9 @@ aws-config = { version = "1.5.8", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1.120.0"
 blurhash = "0.2.3"
 fuji = { workspace = true }
+futures = "0.3.31"
 image = { version = "0.25.3", default-features = false, features = ["jpeg", "webp"] }
+itertools = "0.13.0"
 log = { workspace = true }
 once_cell = "1.20.1"
 regex.workspace = true

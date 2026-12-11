@@ -1,4 +1,5 @@
 use crate::aws::image_size::{ImageSize, ImageType, ImageVariant};
+use crate::models::photo::Orientation;
 use image::{
     DynamicImage, ImageError, ImageFormat, ImageReader, codecs::jpeg::JpegEncoder,
     imageops::FilterType::Lanczos3,
@@ -10,9 +11,13 @@ use std::{
 };
 use strum::IntoEnumIterator;
 
+pub mod catalog;
+pub mod upload;
+
 pub struct PreparedPhoto {
     pub variants: Vec<PreparedVariant>,
     pub blurhash: String,
+    pub orientation: Orientation,
 }
 
 pub struct PreparedVariant {
@@ -68,6 +73,11 @@ pub fn is_supported_source(path: &Path) -> bool {
 pub fn prepare_photo(path: &Path) -> Result<PreparedPhoto, Error> {
     ensure!(is_supported_source(path), ExtensionSnafu { path });
     let image = image::open(path).context(OpenSnafu)?;
+    let orientation = if image.width() > image.height() {
+        Orientation::Landscape
+    } else {
+        Orientation::Portrait
+    };
     let thumbnail = image.thumbnail(100, 100).into_rgba8();
     let blurhash = blurhash::encode(
         4,
@@ -79,7 +89,11 @@ pub fn prepare_photo(path: &Path) -> Result<PreparedPhoto, Error> {
     .context(BlurHashSnafu)?;
     let variants = prepare_variants(&image)?;
 
-    Ok(PreparedPhoto { variants, blurhash })
+    Ok(PreparedPhoto {
+        variants,
+        blurhash,
+        orientation,
+    })
 }
 
 fn prepare_variants(image: &DynamicImage) -> Result<Vec<PreparedVariant>, Error> {
