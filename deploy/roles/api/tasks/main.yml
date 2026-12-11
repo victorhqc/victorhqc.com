@@ -9,6 +9,7 @@
     mode: "0600"
   no_log: true
   notify: restart api
+  tags: [api-env]
 
 - name: Deploy API systemd service
   become: true
