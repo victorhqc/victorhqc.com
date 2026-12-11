@@ -1,16 +1,22 @@
-use crate::app::run_in_background;
+mod card;
+mod heading;
+mod variants;
+
+use crate::{
+    app::run_in_background,
+    icons::DesktopIcon,
+    thumbnails::{ThumbnailState, Thumbnails},
+};
+use card::PhotoCard;
 use core_victorhqc_com::{
-    aws::{
-        S3,
-        image_size::{ImageSize, ImageType, ImageVariant},
-    },
+    aws::S3,
     db::get_pool,
     models::photo::Photo,
     photo::{
         PreparedPhoto,
-        catalog::{CatalogVariant, VariantMeasurements, inspect_photo},
+        catalog::{CatalogVariant, inspect_photo},
         exiftool::read_metadata,
-        prepare_photo,
+        is_supported_source, prepare_photo,
         upload::{
             Error as UploadError, PhotoUpload, UploadTarget, parse_upload_tags, upload_photo,
         },
@@ -19,32 +25,40 @@ use core_victorhqc_com::{
 };
 use fuji::exif::ExifData;
 use gpui_kit::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window,
+    base::TestSupportExt,
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, Sizable,
+        alert::Alert,
         button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputState},
         label::Label,
+        spinner::Spinner,
         v_flex,
     },
-    div,
+    div, list,
     prelude::FluentBuilder,
+    px,
 };
 use rust_i18n::t;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
+
+const CARDS_PER_ROW: usize = 2;
 
 enum Page {
     Loading,
     List,
-    Detail {
-        photo: Photo,
-        variants: Vec<CatalogVariant>,
-        uploaded: bool,
-    },
+    Detail(Result<PhotoDetail, SharedString>),
     Draft(Draft),
     Error(SharedString),
+}
+
+struct PhotoDetail {
+    photo: Photo,
+    variants: Vec<CatalogVariant>,
 }
 
 struct Draft {
@@ -170,11 +184,22 @@ impl Transfer {
 pub(crate) struct PhotosView {
     db_url: String,
     locale: &'static str,
-    photos: Vec<Photo>,
+    photos: Arc<[PhotoCard]>,
+    list_state: ListState,
+    thumbnails: Option<Thumbnails>,
     page: Page,
 }
 
 impl PhotosView {
+    pub(crate) fn is_detail(&self) -> bool {
+        matches!(self.page, Page::Detail(_))
+    }
+
+    pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::List;
+        cx.notify();
+    }
+
     pub(crate) fn new(
         db_url: String,
         locale: &'static str,
@@ -189,7 +214,7 @@ impl PhotosView {
             let _ = view.update_in(cx, |view, _, cx| {
                 view.page = match result {
                     Ok(photos) => {
-                        view.photos = photos;
+                        view.set_photos(photos);
                         Page::List
                     }
                     Err(error) => {
@@ -205,9 +230,16 @@ impl PhotosView {
         Self {
             db_url,
             locale,
-            photos: Vec::new(),
+            photos: Arc::default(),
+            list_state: ListState::new(0, ListAlignment::Top, px(128.)),
+            thumbnails: Thumbnails::configured(),
             page: Page::Loading,
         }
+    }
+
+    fn set_photos(&mut self, photos: Vec<PhotoCard>) {
+        self.list_state.reset(photos.len().div_ceil(CARDS_PER_ROW));
+        self.photos = photos.into();
     }
 
     fn text(&self, key: &str) -> SharedString {
@@ -223,17 +255,13 @@ impl PhotosView {
         cx.spawn_in(window, async move |view, cx| {
             let result = inspect.await;
             let _ = view.update_in(cx, |view, _, cx| {
-                view.page = match result {
-                    Ok(variants) => Page::Detail {
-                        photo,
-                        variants,
-                        uploaded: false,
-                    },
+                view.page = Page::Detail(match result {
+                    Ok(variants) => Ok(PhotoDetail { photo, variants }),
                     Err(error) => {
                         eprintln!("{error}");
-                        Page::Error(view.text("inspect_failed"))
+                        Err(view.text("inspect_failed"))
                     }
-                };
+                });
 
                 cx.notify();
             });
@@ -266,6 +294,40 @@ impl PhotosView {
     }
 
     fn choose_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let choice = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        self.prepare_source(
+            async move {
+                match choice.await {
+                    Ok(result) => Ok(result?.and_then(|paths| paths.into_iter().next())),
+                    Err(_) => Ok(None),
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn drop_source(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let [path] = paths.paths() else {
+            return self.show_draft_error("drop_one_jpeg", cx);
+        };
+        if !is_supported_source(path) {
+            return self.show_draft_error("drop_one_jpeg", cx);
+        }
+        self.prepare_source(std::future::ready(Ok(Some(path.clone()))), window, cx);
+    }
+
+    fn prepare_source(
+        &mut self,
+        choice: impl Future<Output = gpui_kit::Result<Option<PathBuf>>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Page::Draft(draft) = &mut self.page else {
             return;
         };
@@ -274,24 +336,14 @@ impl PhotosView {
         }
         draft.stage = Stage::Preparing;
         draft.error = None;
-        let choice = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-
         cx.spawn_in(window, async move |view, cx| {
             let prepared = match choice.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(path) => cx
-                        .background_spawn(async move { PreparedSource::new(path) })
-                        .await
-                        .map(Some),
-                    None => Ok(None),
-                },
-                Ok(Err(error)) => Err(error),
-                Ok(Ok(None)) | Err(_) => Ok(None),
+                Ok(Some(path)) => cx
+                    .background_spawn(async move { PreparedSource::new(path) })
+                    .await
+                    .map(Some),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
             };
 
             let _ = view.update_in(cx, |view, _, cx| {
@@ -390,21 +442,22 @@ impl PhotosView {
         let refresh = run_in_background(cx, load_uploaded_photo(self.db_url.clone(), id));
         cx.spawn_in(window, async move |view, cx| {
             let result = refresh.await;
-            let _ = view.update_in(cx, |view, _, cx| {
-                view.page = match result {
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.page = Page::Detail(match result {
                     Ok((photos, photo, variants)) => {
-                        view.photos = photos;
-                        Page::Detail {
-                            photo,
-                            variants,
-                            uploaded: true,
+                        if let Some(thumbnails) = &view.thumbnails
+                            && view.photos.iter().any(|card| card.photo.id == photo.id)
+                        {
+                            thumbnails.invalidate(&photo, window, cx);
                         }
+                        view.set_photos(photos);
+                        Ok(PhotoDetail { photo, variants })
                     }
                     Err(error) => {
                         eprintln!("{error}");
-                        Page::Error(view.text("upload_refresh_failed"))
+                        Err(view.text("upload_refresh_failed"))
                     }
-                };
+                });
                 cx.notify();
             });
         })
@@ -412,46 +465,12 @@ impl PhotosView {
         cx.notify();
     }
 
-    fn variants<'a>(
-        &self,
-        id: &'static str,
-        variants: impl Iterator<Item = (&'a ImageVariant, Option<VariantMeasurements>)>,
-    ) -> impl IntoElement {
-        div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .children(variants.map(|(variant, measurements)| {
-                let size = match variant.size {
-                    ImageSize::Sm => "SM",
-                    ImageSize::Md => "MD",
-                    ImageSize::Hd => "HD",
-                    ImageSize::HdPlus => "HD+",
-                };
-                let kind = match variant.kind {
-                    ImageType::Jpeg => "JPEG",
-                    ImageType::Webp => "WebP",
-                };
-                let data = match measurements {
-                    Some(m) => t!(
-                        "variant_measurements",
-                        locale = self.locale,
-                        width = m.width,
-                        height = m.height,
-                        bytes = m.byte_count,
-                    )
-                    .into_owned(),
-                    None => self.text("variant_not_recorded").to_string(),
-                };
-                Label::new(format!("{size} {kind}: {data}"))
-                    .id(format!("variant-{}-{}", variant.size, variant.kind))
-            }))
-    }
-
     fn render_draft(&self, draft: &Draft, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .gap_3()
+        let body = v_flex()
+            .id("draft-fields-and-preview")
+            .overflow_y_scroll()
+            .min_h_0()
+            .gap_4()
             .child(Label::new(self.text(draft.target.heading())).text_xl())
             .when_some(draft.error.clone(), |this, error| {
                 this.child(
@@ -460,37 +479,39 @@ impl PhotosView {
                         .text_color(cx.theme().danger),
                 )
             })
-            .child(
-                h_flex()
-                    .gap_4()
-                    .items_start()
-                    .child(self.render_draft_fields(draft))
-                    .child(self.render_draft_source(&draft.stage, cx)),
-            )
+            .child(self.render_draft_fields(draft))
+            .children(self.render_draft_source(&draft.stage, cx));
+        v_flex()
+            .w_full()
+            .max_w(px(640.))
+            .min_h_0()
+            .gap_4()
+            .child(body)
             .child(self.render_draft_actions(draft, cx))
     }
 
     fn render_draft_fields(&self, draft: &Draft) -> impl IntoElement {
         let field = |id: &'static str, name, state: &Entity<InputState>| {
             let label = self.text(name);
-            v_flex().gap_1().child(Label::new(label.clone())).child(
-                Input::new(state)
-                    .id(id)
-                    .aria_label(label)
-                    .disabled(draft.busy()),
-            )
+            v_flex()
+                .gap_1()
+                .child(Label::new(label.clone()).text_sm())
+                .child(
+                    Input::new(state)
+                        .id(id)
+                        .aria_label(label)
+                        .disabled(draft.busy()),
+                )
         };
         v_flex()
-            .flex_1()
+            .w_full()
             .min_w_0()
-            .gap_2()
+            .gap_3()
             .map(|this| match &draft.target {
                 DraftTarget::New { title, tags } => this
                     .child(field("photo-upload-title", "title", title))
                     .child(field("photo-upload-tags", "upload_tags", tags)),
-                DraftTarget::Replace(photo) => this
-                    .child(Label::new(photo.title.clone()))
-                    .child(Label::new(photo.id.clone()).text_sm()),
+                DraftTarget::Replace(photo) => this.child(heading::photo_heading(photo)),
             })
             .child(field(
                 "photo-upload-recipe",
@@ -499,19 +520,16 @@ impl PhotosView {
             ))
     }
 
-    fn render_draft_source(&self, stage: &Stage, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().flex_1().min_w_0().gap_2().map(|this| match stage {
-            Stage::ChooseSource => this.child(
-                h_flex().child(
-                    Button::new("choose-photo-source")
-                        .primary()
-                        .label(self.text("choose_photo_source"))
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.choose_source(window, cx)),
-                        ),
-                ),
+    fn render_draft_source(&self, stage: &Stage, cx: &App) -> Option<impl IntoElement> {
+        let this = v_flex().min_w_0().gap_2();
+        Some(match stage {
+            Stage::ChooseSource => return None,
+            Stage::Preparing => this.child(
+                h_flex()
+                    .gap_2()
+                    .child(Spinner::new().small().icon(DesktopIcon::LoaderPinwheel))
+                    .child(Label::new(self.text("preparing_photo"))),
             ),
-            Stage::Preparing => this.child(Label::new(self.text("preparing_photo"))),
             Stage::Ready(source) => this
                 .child(Label::new(
                     source
@@ -522,23 +540,55 @@ impl PhotosView {
                         .into_owned(),
                 ))
                 .child(Label::new(self.text("preview_heading")).id("preview-heading"))
-                .child(
-                    self.variants(
-                        "prepared-variants",
-                        source
-                            .photo
-                            .variants
-                            .iter()
-                            .map(|output| (&output.variant, Some(output.into()))),
-                    ),
-                ),
+                .child(variants::table(
+                    "prepared-variants",
+                    self.locale,
+                    source
+                        .photo
+                        .variants
+                        .iter()
+                        .map(|output| (&output.variant, Some(output.into()))),
+                    cx,
+                )),
             Stage::Uploading => this.child(Label::new(self.text("uploading_photo"))),
         })
     }
 
     fn render_draft_actions(&self, draft: &Draft, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
+            .flex_shrink_0()
+            .justify_end()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .pt_3()
             .gap_2()
+            .when(matches!(draft.stage, Stage::ChooseSource), |actions| {
+                actions.child(
+                    h_flex()
+                        .id("drop-photo-source")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .justify_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_dashed()
+                        .border_color(cx.theme().border)
+                        .px_2()
+                        .py_1()
+                        .child(
+                            Label::new(self.text("drop_jpeg_here"))
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                            style.border_color(cx.theme().primary).bg(cx.theme().accent)
+                        })
+                        .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+                            view.drop_source(paths, window, cx)
+                        })),
+                )
+            })
             .child(
                 Button::new("cancel-upload")
                     .secondary()
@@ -546,6 +596,16 @@ impl PhotosView {
                     .disabled(draft.busy())
                     .on_click(cx.listener(|view, _, window, cx| view.cancel_draft(window, cx))),
             )
+            .when(matches!(draft.stage, Stage::ChooseSource), |actions| {
+                actions.child(
+                    Button::new("choose-photo-source")
+                        .primary()
+                        .label(self.text("choose_photo_source"))
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.choose_source(window, cx)),
+                        ),
+                )
+            })
             .when(matches!(draft.stage, Stage::Ready(_)), |this| {
                 this.child(
                     Button::new("transfer-photo")
@@ -555,11 +615,155 @@ impl PhotosView {
                 )
             })
     }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let photos = self.photos.clone();
+        let thumbnails = self.thumbnails.clone();
+        let unavailable = self.text("thumbnail_unavailable");
+        let view = cx.weak_entity();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .child(
+                h_flex().child(
+                    Button::new("new-photo")
+                        .primary()
+                        .icon(DesktopIcon::Plus)
+                        .label(self.text("new_photo"))
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.start_draft(None, window, cx)),
+                        ),
+                ),
+            )
+            .map(|content| {
+                if photos.is_empty() {
+                    return content.child(Label::new(self.text("no_photos")));
+                }
+                content.child(
+                    list(self.list_state.clone(), move |index, window, cx| {
+                        let start = index * CARDS_PER_ROW;
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_start()
+                            .gap_3()
+                            .pb_3()
+                            .children(photos[start..].iter().take(CARDS_PER_ROW).map(|card| {
+                                let selected = card.photo.clone();
+                                let view = view.clone();
+                                let image = thumbnails
+                                    .as_ref()
+                                    .map_or(ThumbnailState::Unavailable, |storage| {
+                                        storage.image(&card.photo, window, cx)
+                                    });
+                                card.button(image, unavailable.clone(), cx).on_click(
+                                    move |_, window, cx| {
+                                        let _ = view.update(cx, |view, cx| {
+                                            view.inspect(selected.clone(), window, cx);
+                                        });
+                                    },
+                                )
+                            }))
+                            .into_any_element()
+                    })
+                    .flex_1()
+                    .min_h_0(),
+                )
+            })
+    }
+
+    fn render_detail(
+        &self,
+        detail: &Result<PhotoDetail, SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let page = v_flex().gap_3();
+        let detail = match detail {
+            Ok(detail) => detail,
+            Err(error) => return page.child(self.render_error(error, cx)),
+        };
+        let replacement = detail.photo.clone();
+        let preview = self
+            .thumbnails
+            .as_ref()
+            .map_or(ThumbnailState::Unavailable, |storage| {
+                storage.image(&detail.photo, window, cx)
+            });
+        let height = if matches!(preview, ThumbnailState::Unavailable) {
+            px(36.)
+        } else {
+            px(240.)
+        };
+        page.child(
+            h_flex().child(
+                Button::new("replace-photo")
+                    .primary()
+                    .label(self.text("replace_photo"))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.start_draft(Some(replacement.clone()), window, cx);
+                    })),
+            ),
+        )
+        .child(
+            preview
+                .frame(
+                    gpui_kit::ObjectFit::Contain,
+                    self.text("thumbnail_unavailable"),
+                    cx,
+                )
+                .id("detail-preview")
+                .h(height),
+        )
+        .child(self.render_measurements(detail, cx))
+    }
+
+    fn render_measurements(&self, detail: &PhotoDetail, cx: &App) -> impl IntoElement {
+        let photo = &detail.photo;
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(heading::photo_heading(photo))
+                    .child(Label::new(photo.filename.clone()).italic()),
+            )
+            .when(
+                detail.variants.iter().any(|v| v.measurements.is_none()),
+                |section| {
+                    section.child(
+                        div().id("measurements-warning").test_support().child(
+                            Alert::warning(
+                                "missing-measurements",
+                                self.text("missing_measurements_help"),
+                            )
+                            .title(self.text("missing_measurements_title")),
+                        ),
+                    )
+                },
+            )
+            .child(variants::table(
+                "catalog-variants",
+                self.locale,
+                detail
+                    .variants
+                    .iter()
+                    .map(|entry| (&entry.variant, entry.measurements)),
+                cx,
+            ))
+    }
+
+    fn render_error(&self, error: &SharedString, cx: &App) -> impl IntoElement {
+        Label::new(error.clone())
+            .id("photo-error")
+            .text_color(cx.theme().danger)
+    }
 }
 
-async fn list_photos(url: String) -> gpui_kit::Result<Vec<Photo>> {
+async fn list_photos(url: String) -> gpui_kit::Result<Vec<PhotoCard>> {
     let mut conn = SqliteConnection::connect(&url).await?;
-    Ok(Photo::find_all(&mut conn, None).await?)
+    PhotoCard::load(&mut conn).await
 }
 
 async fn inspect_variants(url: String, id: String) -> gpui_kit::Result<Vec<CatalogVariant>> {
@@ -570,16 +774,16 @@ async fn inspect_variants(url: String, id: String) -> gpui_kit::Result<Vec<Catal
 async fn load_uploaded_photo(
     url: String,
     id: String,
-) -> gpui_kit::Result<(Vec<Photo>, Photo, Vec<CatalogVariant>)> {
+) -> gpui_kit::Result<(Vec<PhotoCard>, Photo, Vec<CatalogVariant>)> {
     let mut conn = SqliteConnection::connect(&url).await?;
-    let photos = Photo::find_all(&mut conn, None).await?;
+    let photos = PhotoCard::load(&mut conn).await?;
     let photo = Photo::find_by_id(&mut conn, &id).await?;
     let variants = inspect_photo(&mut conn, &id).await?;
     Ok((photos, photo, variants))
 }
 
 impl Render for PhotosView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("photos-content")
             .flex()
@@ -587,89 +791,16 @@ impl Render for PhotosView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .overflow_y_scroll()
+            .when(!matches!(self.page, Page::List | Page::Draft(_)), |this| {
+                this.overflow_y_scroll()
+            })
             .gap_3()
             .map(|content| match &self.page {
                 Page::Loading => content.child(Label::new(self.text("loading"))),
-                Page::Error(error) => content.child(
-                    Label::new(error.clone())
-                        .id("photo-error")
-                        .text_color(cx.theme().danger),
-                ),
+                Page::Error(error) => content.child(self.render_error(error, cx)),
                 Page::Draft(draft) => content.child(self.render_draft(draft, cx)),
-                Page::List => content
-                    .child(
-                        h_flex().child(
-                            Button::new("new-photo")
-                                .primary()
-                                .label(self.text("new_photo"))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.start_draft(None, window, cx)
-                                })),
-                        ),
-                    )
-                    .when(self.photos.is_empty(), |this| {
-                        this.child(Label::new(self.text("no_photos")))
-                    })
-                    .children(self.photos.iter().rev().map(|photo| {
-                        let photo = photo.clone();
-                        Button::new(format!("photo-{}", photo.id))
-                            .secondary()
-                            .label(format!("{} — {}", photo.title, photo.filename))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.inspect(photo.clone(), window, cx);
-                            }))
-                    })),
-                Page::Detail {
-                    photo,
-                    variants,
-                    uploaded,
-                } => {
-                    let replacement = photo.clone();
-                    content
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("back-to-photos")
-                                        .secondary()
-                                        .label(self.text("back_to_photos"))
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.page = Page::List;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("replace-photo")
-                                        .primary()
-                                        .label(self.text("replace_photo"))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.start_draft(Some(replacement.clone()), window, cx)
-                                        })),
-                                ),
-                        )
-                        .when(*uploaded, |this| {
-                            this.child(
-                                Label::new(self.text("upload_complete")).id("upload-complete"),
-                            )
-                        })
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(Label::new(photo.title.clone()).id("photo-title").text_xl())
-                                .child(Label::new(photo.filename.clone()))
-                                .child(Label::new(photo.id.clone()).id("photo-id").text_sm()),
-                        )
-                        .child(Label::new(self.text("storage_status")).id("storage-status"))
-                        .child(
-                            self.variants(
-                                "catalog-variants",
-                                variants
-                                    .iter()
-                                    .map(|entry| (&entry.variant, entry.measurements)),
-                            ),
-                        )
-                }
+                Page::List => content.child(self.render_list(cx)),
+                Page::Detail(detail) => content.child(self.render_detail(detail, window, cx)),
             })
     }
 }

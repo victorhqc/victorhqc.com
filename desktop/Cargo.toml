@@ -9,12 +9,12 @@ core-victorhqc-com.workspace = true
 dotenvy.workspace = true
 fuji.workspace = true
 gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets"] }
+image = { version = "0.25.3", default-features = false, features = ["jpeg", "webp"] }
 rust-i18n = "4.2.4"
 sys-locale = "0.3.2"
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-kit = { version = "0.11.0", default-features = false, features = ["test-support"] }
-image = { version = "0.25.3", default-features = false, features = ["jpeg", "webp"] }
 serde_json.workspace = true
 tempfile = "3"

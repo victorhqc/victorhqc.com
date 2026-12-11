@@ -185,9 +185,20 @@ SQLX_OFFLINE=true cargo test --locked -p desktop --test collections -- --include
 
 ### Inspect and upload photos on macOS
 
-Open **Photos** to browse the local catalog. Select a photo to see its ID and
-the expected JPEG and WebP variants. **Not recorded** means the catalog has no
-measurements for that variant. Inspection never checks S3.
+Select **Photos** in the sidebar to browse the local catalog. Use **Cmd+B** or
+the sidebar toggle next to the macOS window controls to hide or reopen the sidebar without leaving your view.
+Photos appear in a two-column grid that wraps to one column in a narrow window.
+Each card shows a thumbnail from the configured S3 bucket and its catalog tags.
+Long filenames keep their beginning and end; hover over the filename for the full
+name. If the image cannot load, the card shows **No image** and you can still
+open the photo.
+
+Select a photo to see its uncropped preview and the expected JPEG and WebP variants.
+Hover over the short ID to see the full UUID. **Not recorded** means the catalog
+has no measurements for that variant. To record them, choose **Replace photo**
+and upload the original JPEG again. The ID stays the same. Measurements come
+from SQLite even when the preview is unavailable. Use the Back arrow next to
+the sidebar toggle to return to Photos, even if reading the detail failed.
 
 For uploads, use the ExifTool installation and development S3 settings
 described above. Run the app from the repository root so it can find ExifTool.
@@ -197,8 +208,9 @@ too: the app reads `.env` only when `DATABASE_URL` is unset.
 1. Click **New photo**, or open a photo and click **Replace photo**.
 2. Enter a title and optional comma-separated tags for a new photo. If the
    JPEG uses a new Fujifilm recipe, enter a name for it.
-3. Click **Choose JPEG…**. Review each output's width, height, and encoded
-   byte count. Nothing is sent to S3 until you click **Upload to S3**.
+3. Drag one JPEG from Finder onto **Drop a JPEG here**, or click **Choose JPEG…**.
+   Review each output's width, height, and encoded
+   byte count. No variants are uploaded until you click **Upload to S3**.
 4. After upload, the catalog has the same measurements as CLI `inspect`.
    Replacement keeps the photo's ID, title, and tags.
 

@@ -5,33 +5,60 @@ photos:
 collections:
   en: Collections
   es-MX: Colecciones
+open_sidebar:
+  en: Open sidebar
+  es-MX: Abrir barra lateral
+close_sidebar:
+  en: Close sidebar
+  es-MX: Cerrar barra lateral
 new_photo:
   en: New photo
   es-MX: Nueva foto
 no_photos:
   en: No photos in this catalog.
   es-MX: No hay fotos en este catálogo.
+thumbnail_unavailable:
+  en: No image
+  es-MX: Sin imagen
 back_to_photos:
   en: Back to photos
   es-MX: Volver a las fotos
 inspect_failed:
   en: Could not read the photo from the local catalog.
   es-MX: No se pudo leer la foto del catálogo local.
-storage_status:
-  en: Expected variants from the local catalog. S3 objects were not checked.
-  es-MX: Variantes esperadas del catálogo local. No se verificaron los objetos en S3.
+missing_measurements_title:
+  en: Missing measurements
+  es-MX: Faltan medidas
+missing_measurements_help:
+  en: To record dimensions and file sizes, choose “Replace photo” and upload the original JPEG again.
+  es-MX: Para registrar las dimensiones y los tamaños de archivo, selecciona «Reemplazar foto» y vuelve a subir el JPEG original.
 variant_not_recorded:
   en: not recorded
   es-MX: sin registro
-variant_measurements:
-  en: "%{width} × %{height} px · %{bytes} bytes"
-  es-MX: "%{width} × %{height} px · %{bytes} bytes"
+variant_column:
+  en: Variant
+  es-MX: Variante
+dimensions_column:
+  en: Dimensions
+  es-MX: Dimensiones
+file_size_column:
+  en: File size
+  es-MX: Tamaño
+encoded_bytes:
+  en: "%{bytes} bytes"
+  es-MX: "%{bytes} bytes"
 replace_photo:
   en: Replace photo
   es-MX: Reemplazar foto
 choose_photo_source:
   en: Choose JPEG…
   es-MX: Elegir JPEG…
+drop_jpeg_here:
+  en: Drop a JPEG here
+  es-MX: Suelta un JPEG aquí
+drop_one_jpeg:
+  en: Drop one JPEG file at a time.
+  es-MX: Suelta un solo archivo JPEG a la vez.
 preparing_photo:
   en: Preparing variants…
   es-MX: Preparando variantes…
@@ -62,9 +89,6 @@ upload_recipe_required:
 uploading_photo:
   en: Uploading variants…
   es-MX: Subiendo variantes…
-upload_complete:
-  en: Upload complete.
-  es-MX: Se completó la carga.
 upload_failed:
   en: Upload did not complete. Check the source and your S3 settings, then choose the source again.
   es-MX: No se completó la carga. Revisa el archivo y la configuración de S3, y vuelve a elegir el archivo.

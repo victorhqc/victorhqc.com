@@ -1,0 +1,54 @@
+use gpui_kit::component::Icon;
+
+pub(crate) enum DesktopIcon {
+    ArrowLeft,
+    PanelLeftClose,
+    PanelLeftOpen,
+    Plus,
+    LoaderPinwheel,
+}
+
+impl DesktopIcon {
+    fn svg(&self) -> &'static [u8] {
+        match self {
+            DesktopIcon::ArrowLeft => include_bytes!("../assets/icons/arrow-left.svg"),
+            DesktopIcon::PanelLeftClose => include_bytes!("../assets/icons/panel-left-close.svg"),
+            DesktopIcon::PanelLeftOpen => include_bytes!("../assets/icons/panel-left-open.svg"),
+            DesktopIcon::Plus => include_bytes!("../assets/icons/plus.svg"),
+            DesktopIcon::LoaderPinwheel => include_bytes!("../assets/icons/loader-pinwheel.svg"),
+        }
+    }
+}
+
+impl From<DesktopIcon> for Icon {
+    fn from(icon: DesktopIcon) -> Self {
+        Icon::default().data(icon.svg())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DesktopIcon;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn supplied_icons_rasterize_as_distinct_visible_shapes(cx: &mut TestAppContext) {
+        let renderer = cx.update(|cx| cx.svg_renderer());
+        let icons = [
+            DesktopIcon::ArrowLeft,
+            DesktopIcon::PanelLeftClose,
+            DesktopIcon::PanelLeftOpen,
+            DesktopIcon::Plus,
+            DesktopIcon::LoaderPinwheel,
+        ]
+        .map(|icon| {
+            let image = renderer.render_single_frame(icon.svg(), 1.).unwrap();
+            let pixels = image.as_bytes(0).unwrap().to_vec();
+            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
+            pixels
+        });
+        for (index, icon) in icons.iter().enumerate() {
+            assert!(!icons[..index].contains(icon));
+        }
+    }
+}

@@ -8,6 +8,7 @@ use core_victorhqc_com::{
 use gpui_kit::{
     AnyWindowHandle, AppContext, TestAppContext, Window,
     base::Root,
+    component::ActiveTheme,
     px, size,
     test::{TestAppContextExt, TestWindowExt},
 };
@@ -18,8 +19,9 @@ use std::{
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tempfile::TempDir;
 
@@ -64,19 +66,33 @@ impl Catalog {
     }
 
     fn seed_legacy_photo(&self) {
+        self.seed(
+            "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+             VALUES ('photo-1', 'An older photo', 'old.jpg', 'JPEG', 0, 0)",
+        );
+    }
+
+    fn seed(&self, statements: &str) {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let pool = SqlitePool::connect(&self.db_url).await.unwrap();
-
-            sqlx::query(
-                "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
-                 VALUES ('photo-1', 'An older photo', 'old.jpg', 'JPEG', 0, 0)",
-            )
-            .execute(&pool)
-            .await
-            .unwrap();
-
+            sqlx::raw_sql(statements).execute(&pool).await.unwrap();
             pool.close().await;
         });
+    }
+
+    fn seed_tagged_and_untagged_photos(&self) {
+        self.seed(
+            "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at) VALUES
+                 ('tagged', 'Tagged photo', 'tagged.jpg', 'JPEG', 1, 1),
+                 ('untagged', 'Untagged photo', 'untagged.jpg', 'JPEG', 2, 2);
+             INSERT INTO tags (id, name, created_at, updated_at, deleted) VALUES
+                 ('film', 'film', 0, 0, FALSE), ('travel', 'travel', 0, 0, FALSE),
+                 ('hidden', 'hidden', 0, 0, TRUE), ('detached', 'detached', 0, 0, FALSE);
+             INSERT INTO photo_tags (id, tag_id, photo_id) VALUES
+                 ('attached-film', 'film', 'tagged'),
+                 ('attached-travel', 'travel', 'tagged'),
+                 ('attached-hidden', 'hidden', 'tagged');",
+        );
     }
 
     fn run_isolated(&self, test: &str, step: &str, endpoint: Option<&str>) {
@@ -117,21 +133,6 @@ impl Catalog {
             .unwrap()
             .block_on(only_photo(&self.db_url))
     }
-
-    fn assert_no_storage_access(&self, test: &str, step: &str) {
-        let storage = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        storage.set_nonblocking(true).unwrap();
-        self.run_isolated(
-            test,
-            step,
-            Some(&format!("http://{}", storage.local_addr().unwrap())),
-        );
-        assert_eq!(
-            storage.accept().unwrap_err().kind(),
-            ErrorKind::WouldBlock,
-            "{test} contacted storage"
-        );
-    }
 }
 
 async fn only_photo(db_url: &str) -> (String, String, String) {
@@ -144,7 +145,441 @@ async fn only_photo(db_url: &str) -> (String, String, String) {
     photo
 }
 
+#[gpui_kit::test]
+async fn new_photo_fields_and_actions_share_one_column(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "new-photo");
+    for (width, height) in [(820., 620.), (620., 440.)] {
+        cx.simulate_window_resize(handle, size(px(width), px(height)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let title = window.find("photo-upload-title").bounds();
+            let tags = window.find("photo-upload-tags").bounds();
+            let recipe = window.find("photo-upload-recipe").bounds();
+            let cancel = window.find("cancel-upload").bounds();
+            let choose = window.find("choose-photo-source").bounds();
+            assert!(title.bottom() < tags.top() && tags.bottom() < recipe.top());
+            assert_eq!(title.left(), recipe.left());
+            assert_eq!(tags.right(), recipe.right());
+            assert!(choose.top() > recipe.bottom());
+            assert_eq!(choose.right(), recipe.right());
+            assert_eq!(cancel.top(), choose.top());
+            assert!(cancel.right() < choose.left());
+            assert!(choose.bottom() <= px(height));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn navigate_between_collections_and_photos(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_catalog(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("heading").value(), Some("Photo Collections"));
+        assert!(window.try_find("collection-street").is_some());
+        assert_destinations(window, cx, "Collections");
+        click_destination(window, "Photos", cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "new-photo").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("heading").value(), Some("Photos"));
+        assert_destinations(window, cx, "Photos");
+        assert!(window.try_find("collection-street").is_none());
+        click_destination(window, "Collections", cx);
+        assert_eq!(window.find("heading").value(), Some("Photo Collections"));
+        assert!(window.try_find("collection-street").is_some());
+        assert_destinations(window, cx, "Collections");
+        assert!(window.try_find("new-photo").is_none());
+    })
+    .unwrap();
+}
+
+fn assert_destinations(window: &mut Window, cx: &gpui_kit::App, active: &str) {
+    let scale = window.scale_factor();
+    let quads = window.painted_quads();
+    for name in ["Collections", "Photos"] {
+        let item = window.within("destinations").find(destination_id(name));
+        assert!(item.visible());
+        let bounds = item.bounds().scale(scale);
+        assert_eq!(
+            quads.iter().any(|quad| {
+                quad.bounds == bounds
+                    && quad.background.as_solid() == Some(cx.theme().sidebar_accent)
+            }),
+            name == active,
+            "{name} should only have the accent background when selected",
+        );
+    }
+}
+
+fn click_destination(window: &mut Window, name: &str, cx: &mut gpui_kit::App) {
+    window
+        .within("destinations")
+        .click(destination_id(name), cx);
+}
+
+fn destination_id(name: &str) -> &'static str {
+    match name {
+        "Collections" => "0-0",
+        "Photos" => "0-1",
+        _ => panic!("unknown destination {name}"),
+    }
+}
+
+#[gpui_kit::test]
+async fn toggle_the_sidebar_without_leaving_the_current_view(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "photo-1").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_sidebar_toggle(window, "Close sidebar");
+        let toggle = window.within("title-bar").find("toggle-sidebar").bounds();
+        let back = window.within("title-bar").find("back-to-photos").bounds();
+        let title = window.within("title-bar").find("window-title").bounds();
+        assert!(toggle.right() <= back.left() && back.right() < title.left());
+        assert_eq!(title.left(), window.find("heading").bounds().left());
+        window.press("cmd-b", cx);
+        assert_sidebar_toggle(window, "Open sidebar");
+        assert!(window.try_find("0-1").is_none());
+        assert!(window.find("window-title").bounds().left() < title.left());
+        assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+        window.press("cmd-b", cx);
+        assert_sidebar_toggle(window, "Close sidebar");
+        assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+        window.click("toggle-sidebar", cx);
+        assert_sidebar_toggle(window, "Open sidebar");
+        assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+        window.click("toggle-sidebar", cx);
+        assert_sidebar_toggle(window, "Close sidebar");
+        assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+        window.click("replace-photo", cx);
+        window.click("photo-upload-recipe", cx);
+        window.input("Keep this draft", cx);
+        window.press("cmd-b", cx);
+        assert_sidebar_toggle(window, "Open sidebar");
+        assert_eq!(
+            window.find("photo-upload-recipe").value(),
+            Some("Keep this draft")
+        );
+        window.click("toggle-sidebar", cx);
+        assert_sidebar_toggle(window, "Close sidebar");
+        assert_eq!(
+            window.find("photo-upload-recipe").value(),
+            Some("Keep this draft")
+        );
+        assert_eq!(window.find("heading").value(), Some("Photos"));
+        window.click("cancel-upload", cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "photo-title").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-b", cx);
+        assert_sidebar_toggle(window, "Open sidebar");
+    })
+    .unwrap();
+}
+
+fn assert_sidebar_toggle(window: &Window, label: &str) {
+    let toggle = window
+        .try_find("toggle-sidebar")
+        .expect("the sidebar needs a visible toggle");
+    assert!(toggle.visible());
+    assert_eq!(toggle.label(), Some(label));
+}
+
+#[gpui_kit::test]
+async fn browse_fixed_width_photo_cards_in_two_columns(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed_legacy_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    let width = cx
+        .update_window(handle, |_, window, _| {
+            let first = window.find("photo-untagged").bounds();
+            let second = window.find("photo-tagged").bounds();
+            let third = window.find("photo-photo-1").bounds();
+            assert_eq!(first.top(), second.top());
+            assert!(first.right() < second.left());
+            assert_eq!(first.size.width, second.size.width);
+            assert_eq!(first.left(), third.left());
+            assert!(third.top() > first.bottom());
+            first.size.width
+        })
+        .unwrap();
+
+    cx.simulate_window_resize(handle, size(px(620.), px(620.)));
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        let first = window.find("photo-untagged").bounds();
+        let second = window.find("photo-tagged").bounds();
+        first.size.width == width && second.left() == first.left() && second.top() > first.bottom()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn hover_the_short_photo_id_to_read_the_full_uuid(cx: &mut TestAppContext) {
+    const ID: &str = "88e8c3d4-218e-4379-8790-d5f2b9edea53";
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    catalog.seed(&format!("UPDATE photos SET id = '{ID}'"));
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, ID).await;
+    for replacement in [false, true] {
+        if replacement {
+            click(handle, cx, "replace-photo");
+        }
+        cx.update_window(handle, |_, window, cx| {
+            let title = window.find("photo-title").bounds();
+            let id = window.find("photo-id").bounds();
+            assert!(id.left() >= title.right() && id.center().y <= title.bottom());
+            assert_eq!(window.find("photo-id").value(), Some("88e8c3d4"));
+            assert!(window.try_find("full-photo-id").is_none());
+            window.hover("photo-id", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+            window
+                .try_find("full-photo-id")
+                .is_some_and(|label| label.value() == Some(ID))
+        })
+        .await;
+    }
+}
+
+#[gpui_kit::test]
+async fn reveal_the_full_photo_filename_on_hover(cx: &mut TestAppContext) {
+    let filename = "20251216-1704-10318_Querétaro_Natural_Arc_under_the_trees_M6_50mm.JPG";
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    catalog.seed(&format!("UPDATE photos SET filename = '{filename}'"));
+    let handle = open_photos(&catalog.db_url, cx).await;
+    let tooltip_visible = |window: &Window, cx: &gpui_kit::App| {
+        let card = window
+            .find("photo-photo-1")
+            .bounds()
+            .scale(window.scale_factor());
+        window.painted_quads().iter().any(|quad| {
+            quad.background == cx.theme().tokens.popover.into()
+                && quad.bounds.size.width > card.size.width
+                && quad.bounds.size.height < card.size.height
+        })
+    };
+    cx.update_window(handle, |_, window, cx| {
+        let card = window.find("photo-photo-1");
+        let label = window.within("photo-photo-1").find("photo-filename");
+        assert_eq!(label.value(), Some(filename));
+        assert!(label.bounds().right() < card.bounds().right());
+        assert!(!tooltip_visible(window, cx));
+        window.within("photo-photo-1").hover("photo-card-title", cx);
+    })
+    .unwrap();
+    cx.executor().timer(Duration::from_secs(2)).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !tooltip_visible(window, cx),
+            "hovering the title shows the filename"
+        );
+        window.within("photo-photo-1").hover("photo-filename", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(2), |window, cx| {
+        tooltip_visible(window, cx)
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.within("photo-photo-1").click("photo-filename", cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "photo-id").await;
+}
+
+#[gpui_kit::test]
+async fn recognize_uploaded_photos_and_their_tags(cx: &mut TestAppContext) {
+    const TEST: &str = "recognize_uploaded_photos_and_their_tags";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let handle = open_photos(&db_url, cx).await;
+        cx.update_window(handle, |_, window, _| {
+            assert_photo_tags(window, "tagged", &["film", "travel"]);
+            assert_photo_tags(window, "untagged", &[]);
+        })
+        .unwrap();
+        for photo in ["tagged", "untagged"] {
+            wait_for_photo_image(handle, cx, photo, "thumbnail").await;
+        }
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    let mut requests = run_with_storage(&catalog, TEST, "available", thumbnail_fixture);
+    requests.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.key.as_str()))
+            .collect::<Vec<_>>(),
+        [("GET", "tagged_Sm"), ("GET", "untagged_Sm")]
+    );
+}
+
+fn assert_photo_tags(window: &mut Window, id: &str, expected: &[&str]) {
+    let row = window.within(format!("photo-{id}"));
+    let tags = row.find_all("photo-tag");
+    assert_eq!(
+        tags.iter()
+            .map(|tag| {
+                assert!(tag.visible());
+                tag.value().unwrap()
+            })
+            .collect::<Vec<_>>(),
+        expected,
+        "attached tags for {id}",
+    );
+}
+
+fn thumbnail_fixture(key: &str) -> Option<Vec<u8>> {
+    let color = match key {
+        "tagged_Sm" => [40, 80, 120],
+        "untagged_Sm" => [200, 80, 40],
+        _ => return None,
+    };
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&RgbImage::from_pixel(12, 8, Rgb(color)))
+        .unwrap();
+    Some(jpeg)
+}
+
+#[gpui_kit::test]
+async fn browse_when_a_thumbnail_is_unavailable(cx: &mut TestAppContext) {
+    const TEST: &str = "browse_when_a_thumbnail_is_unavailable";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let step = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
+        let handle = open_photos(&db_url, cx).await;
+        if step == "available" {
+            wait_for_photo_image(handle, cx, "tagged", "thumbnail").await;
+            open_photo(handle, cx, "tagged").await;
+            cx.update_window(handle, |_, window, _| {
+                assert!(window.within("detail-preview").find("thumbnail").visible());
+            })
+            .unwrap();
+            return;
+        }
+        wait_for_photo_image(handle, cx, "tagged", "thumbnail-unavailable").await;
+        cx.update_window(handle, |_, window, _| {
+            let row = window.within("photo-tagged");
+            assert_eq!(row.find("photo-card-title").value(), Some("Tagged photo"));
+            assert!(row.try_find("thumbnail").is_none());
+            assert_photo_tags(window, "tagged", &["film", "travel"]);
+        })
+        .unwrap();
+        open_photo(handle, cx, "tagged").await;
+        cx.update_window(handle, |_, window, _| {
+            assert_eq!(
+                window
+                    .within("detail-preview")
+                    .find("thumbnail-unavailable")
+                    .value(),
+                Some("No image")
+            );
+            let row = window.within("variant-Sm-Jpeg");
+            assert_eq!(row.find("variant-dimensions").value(), Some("12 × 8 px"));
+            assert_eq!(row.find("variant-size").value(), Some("949.7 kB"));
+            assert!(window.try_find("measurements-warning").is_some());
+        })
+        .unwrap();
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed(
+        "INSERT INTO photo_variant_measurements (photo_id, size, format, width, height, byte_count)
+         VALUES ('tagged', 'Sm', 'Jpeg', 12, 8, 949696)",
+    );
+    run_with_storage(&catalog, TEST, "available", thumbnail_fixture);
+    catalog.run_isolated(TEST, "offline", None);
+    let requests = run_with_storage(&catalog, TEST, "missing", |_| None);
+    assert!(requests.iter().any(|request| request.key == "tagged_Sm"));
+    run_with_storage(&catalog, TEST, "corrupt", |_| Some(b"not a JPEG".to_vec()));
+}
+
+async fn wait_for_photo_image(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    photo: &str,
+    element: &'static str,
+) {
+    let row = format!("photo-{photo}");
+    cx.wait_for(handle, Duration::from_secs(8), |window, _| {
+        window
+            .within(row.clone())
+            .try_find(element)
+            .is_some_and(|image| image.visible())
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn return_from_an_opened_photo(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "toggle-sidebar");
+    open_photo(handle, cx, "photo-1").await;
+    assert_back_to_photos(handle, cx);
+
+    catalog.seed("DROP TABLE photo_variant_measurements");
+    click(handle, cx, "photo-photo-1");
+    cx.wait_for(handle, Duration::from_secs(10), |window, _| {
+        window.try_find("photo-error").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find("photo-error").value(),
+            Some("Could not read the photo from the local catalog.")
+        );
+    })
+    .unwrap();
+    assert_back_to_photos(handle, cx);
+}
+
+fn assert_back_to_photos(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        assert_sidebar_toggle(window, "Open sidebar");
+        let back = window
+            .try_find("back-to-photos")
+            .expect("an opened photo must always offer Back to photos");
+        assert!(back.visible());
+        assert_eq!(back.label(), Some("Back to photos"));
+        window.click("back-to-photos", cx);
+        assert!(window.try_find("back-to-photos").is_none());
+        assert_sidebar_toggle(window, "Open sidebar");
+        assert!(window.find("photo-photo-1").visible());
+        assert!(window.try_find("photo-error").is_none());
+        assert!(window.try_find("collection-street").is_none());
+        assert_eq!(window.find("heading").value(), Some("Photos"));
+    })
+    .unwrap();
+}
+
 async fn open_photos(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
+    let handle = open_catalog(db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        click_destination(window, "Photos", cx)
+    })
+    .unwrap();
+    wait_for(handle, cx, "new-photo").await;
+    handle
+}
+
+async fn open_catalog(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
     cx.update(desktop::init);
     let handle = cx
         .open_window(size(px(820.), px(620.)), |window, cx| {
@@ -153,8 +588,6 @@ async fn open_photos(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
         })
         .into();
     wait_for(handle, cx, "add-collection").await;
-    click(handle, cx, "show-photos");
-    wait_for(handle, cx, "new-photo").await;
     handle
 }
 
@@ -182,16 +615,26 @@ async fn open_photo(handle: AnyWindowHandle, cx: &mut TestAppContext, id: &str) 
         window.click(format!("photo-{id}"), cx)
     })
     .unwrap();
-    wait_for(handle, cx, "storage-status").await;
+    wait_for(handle, cx, "photo-title").await;
 }
 
 fn variant_labels(window: &mut Window, table: &'static str) -> Vec<String> {
     VARIANTS
         .iter()
         .map(|(id, _)| {
-            let row = window.within(table).find(format!("variant-{id}"));
-            assert!(row.visible(), "{id} is not visible in {table}");
-            row.value().unwrap().to_owned()
+            let mut section = window.within(table);
+            let row = section.within(format!("variant-{id}"));
+            let name = row.find("variant-name");
+            let data = if let Some(missing) = row.try_find("variant-missing") {
+                missing.value().unwrap().to_owned()
+            } else {
+                format!(
+                    "{} · {}",
+                    row.find("variant-dimensions").value().unwrap(),
+                    row.find("size-hover").description().unwrap()
+                )
+            };
+            format!("{}: {data}", name.value().unwrap())
         })
         .collect()
 }
@@ -200,6 +643,7 @@ fn variant_labels(window: &mut Window, table: &'static str) -> Vec<String> {
 async fn browse_the_catalog_offline(cx: &mut TestAppContext) {
     if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
         let handle = open_photos(&db_url, cx).await;
+        wait_for_photo_image(handle, cx, "photo-1", "thumbnail-unavailable").await;
         open_photo(handle, cx, "photo-1").await;
 
         cx.update_window(handle, |_, window, _| {
@@ -208,10 +652,8 @@ async fn browse_the_catalog_offline(cx: &mut TestAppContext) {
                 variant_labels(window, "catalog-variants"),
                 VARIANTS.map(|(_, name)| format!("{name}: not recorded"))
             );
-            assert_eq!(
-                window.find("storage-status").value(),
-                Some("Expected variants from the local catalog. S3 objects were not checked.")
-            );
+            assert!(window.try_find("storage-status").is_none());
+            assert!(window.try_find("measurements-warning").is_some());
         })
         .unwrap();
         return;
@@ -219,7 +661,15 @@ async fn browse_the_catalog_offline(cx: &mut TestAppContext) {
 
     let catalog = Catalog::new();
     catalog.seed_legacy_photo();
-    catalog.assert_no_storage_access("browse_the_catalog_offline", "legacy");
+    catalog.run_isolated("browse_the_catalog_offline", "legacy", None);
+    let requests = run_with_storage(&catalog, "browse_the_catalog_offline", "missing", |_| None);
+    assert_eq!(
+        requests.len(),
+        1,
+        "list and detail should share the same preview request"
+    );
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].key, "photo-1_Sm");
 }
 
 fn source_jpeg(dir: &Path, name: &str, dimensions: (u32, u32)) -> PathBuf {
@@ -251,6 +701,54 @@ async fn choose_source(handle: AnyWindowHandle, cx: &mut TestAppContext, path: P
         Some(vec![path])
     });
     wait_for(handle, cx, "preview-heading").await;
+}
+
+fn drop_sources(handle: AnyWindowHandle, cx: &mut TestAppContext, paths: Vec<PathBuf>) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, InputEvent};
+    cx.update_window(handle, |_, window, cx| {
+        window.hover("heading", cx);
+        let position = window.find("drop-photo-source").bounds().center();
+        for event in [
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(paths.into()),
+            },
+            FileDropEvent::Submit { position },
+        ] {
+            window.dispatch_event(event.to_platform_input(), cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn reject_invalid_photo_drops_without_losing_the_draft(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "new-photo");
+    cx.update_window(handle, |_, window, cx| {
+        window.click("photo-upload-title", cx);
+        window.input("Street", cx);
+    })
+    .unwrap();
+    for paths in [
+        vec!["one.jpg".into(), "two.jpg".into()],
+        vec!["notes.txt".into()],
+        vec![catalog.dir.path().into()],
+    ] {
+        drop_sources(handle, cx, paths);
+        cx.update_window(handle, |_, window, _| {
+            assert_eq!(
+                window.find("photo-error").value(),
+                Some("Drop one JPEG file at a time.")
+            );
+            assert_eq!(window.find("photo-upload-title").value(), Some("Street"));
+            assert!(window.find("choose-photo-source").visible());
+            assert!(window.try_find("transfer-photo").is_none());
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -309,7 +807,13 @@ async fn inspect_the_outputs_before_transfer(cx: &mut TestAppContext) {
     catalog.seed_legacy_photo();
     fixture_exiftool(catalog.dir.path());
     source_jpeg(catalog.dir.path(), "preview.jpg", (12, 8));
-    catalog.assert_no_storage_access("inspect_the_outputs_before_transfer", "preview");
+    let requests = run_with_storage(
+        &catalog,
+        "inspect_the_outputs_before_transfer",
+        "preview",
+        |_| None,
+    );
+    assert!(requests.iter().all(|request| request.method == "GET"));
     assert_eq!(
         catalog.only_photo(),
         ("photo-1".into(), "An older photo".into(), "old.jpg".into())
@@ -328,7 +832,8 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
         match step.as_str() {
             "new" => {
                 click(handle, cx, "new-photo");
-                choose_source(handle, cx, home.join("new.jpg")).await;
+                drop_sources(handle, cx, vec![home.join("new.jpg")]);
+                wait_for(handle, cx, "preview-heading").await;
                 cx.update_window(handle, |_, window, cx| {
                     assert_ne!(
                         window.find("transfer-photo").disabled(),
@@ -342,7 +847,7 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
                 })
                 .unwrap();
                 click(handle, cx, "transfer-photo");
-                wait_for(handle, cx, "upload-complete").await;
+                wait_for(handle, cx, "replace-photo").await;
             }
             "replace" => {
                 let (id, _, _) = tokio::runtime::Runtime::new()
@@ -350,9 +855,10 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
                     .block_on(only_photo(&db_url));
                 open_photo(handle, cx, &id).await;
                 click(handle, cx, "replace-photo");
-                choose_source(handle, cx, home.join("replacement.jpg")).await;
+                drop_sources(handle, cx, vec![home.join("replacement.jpg")]);
+                wait_for(handle, cx, "preview-heading").await;
                 click(handle, cx, "transfer-photo");
-                wait_for(handle, cx, "upload-complete").await;
+                wait_for(handle, cx, "replace-photo").await;
             }
             "offline" => {
                 assert!(env::var_os("AWS_BUCKET_NAME").is_none());
@@ -374,8 +880,9 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(cli.lines().count(), VARIANTS.len());
+                    assert!(window.try_find("measurements-warning").is_none());
                     assert_eq!(visible, cli_lines);
-                    assert_eq!(window.find("photo-id").value(), Some(id.as_str()));
+                    assert_eq!(window.find("photo-id").value(), Some(&id[..8]));
                 })
                 .unwrap();
             }
@@ -433,29 +940,53 @@ fn cli_inspect(home: &Path, db_url: &str, id: &str) -> String {
 }
 
 fn transfer(catalog: &Catalog, step: &str) -> Vec<(String, Vec<u8>)> {
+    let received: Vec<_> = run_with_storage(catalog, PARITY_TEST, step, |_| None)
+        .into_iter()
+        .filter(|request| request.method == "PUT")
+        .map(|request| (request.key, request.body))
+        .collect();
+    assert_eq!(received.len(), VARIANTS.len());
+    received
+}
+
+fn run_with_storage(
+    catalog: &Catalog,
+    test: &str,
+    step: &str,
+    get: fn(&str) -> Option<Vec<u8>>,
+) -> Vec<StorageRequest> {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = format!("http://{}", socket.local_addr().unwrap());
     socket.set_nonblocking(true).unwrap();
+    let (done, wait) = mpsc::channel::<()>();
     let storage = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(60);
         let mut received = Vec::new();
-        while received.len() < VARIANTS.len() {
+        loop {
             match socket.accept() {
-                Ok((stream, _)) => received.push(serve_put(stream)),
+                Ok((stream, _)) => received.push(serve_storage_request(stream, get)),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "timed out waiting for PUTs");
-                    thread::sleep(Duration::from_millis(5));
+                    if wait.recv_timeout(Duration::from_millis(5))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return received;
+                    }
                 }
                 Err(error) => panic!("{error}"),
             }
         }
-        received
     });
-    catalog.run_isolated(PARITY_TEST, step, Some(&endpoint));
+    catalog.run_isolated(test, step, Some(&endpoint));
+    drop(done);
     storage.join().unwrap()
 }
 
-fn serve_put(stream: TcpStream) -> (String, Vec<u8>) {
+struct StorageRequest {
+    method: String,
+    key: String,
+    body: Vec<u8>,
+}
+
+fn serve_storage_request(stream: TcpStream, get: fn(&str) -> Option<Vec<u8>>) -> StorageRequest {
     // macOS inherits nonblocking mode from the listener.
     stream.set_nonblocking(false).unwrap();
     stream
@@ -465,7 +996,7 @@ fn serve_put(stream: TcpStream) -> (String, Vec<u8>) {
     let mut line = String::new();
     stream.read_line(&mut line).unwrap();
     let mut request = line.split_whitespace();
-    assert_eq!(request.next(), Some("PUT"));
+    let method = request.next().unwrap().to_owned();
     let key = request
         .next()
         .unwrap()
@@ -487,13 +1018,36 @@ fn serve_put(stream: TcpStream) -> (String, Vec<u8>) {
             length = Some(value.trim().parse().unwrap());
         }
     }
-    let mut body = vec![0; length.expect("PUT contains no content-length")];
+    let mut body = vec![
+        0;
+        if method == "PUT" {
+            length.expect("PUT contains no content-length")
+        } else {
+            assert_eq!(method, "GET");
+            0
+        }
+    ];
     stream.read_exact(&mut body).unwrap();
-    stream
-        .get_mut()
-        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    (key, body)
+    let response = if method == "GET" {
+        get(&key)
+    } else {
+        Some(Vec::new())
+    };
+    let status = if response.is_some() {
+        "200 OK"
+    } else {
+        "404 Not Found"
+    };
+    let response = response.unwrap_or_default();
+    let socket = stream.get_mut();
+    write!(
+        socket,
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        response.len(),
+    )
+    .unwrap();
+    socket.write_all(&response).unwrap();
+    StorageRequest { method, key, body }
 }
 
 fn transferred_measurements(received: &[(String, Vec<u8>)], id: &str) -> String {
