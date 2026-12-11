@@ -36,14 +36,42 @@ committing unencrypted vault files.
 ./scripts/unix/setup-dev.sh
 ```
 
-Prepare the environment variables by creating an `.env` file
+For a new checkout, copy the settings that do not contain secrets:
 
 ```sh
 cp .env.example .env
 cp .cargo/config.toml.example .cargo/config.toml
 ```
 
-The `.cargo/config.toml` requires an update, replace the needed keys for AWS.
+### S3 credentials
+
+The API and CLI use the AWS SDK at runtime. A release build does not select production credentials.
+Builds and local collection commands do not need S3 credentials.
+
+**Development.** Use a profile with access only to the development bucket.
+If your AWS account uses IAM Identity Center, run these AWS CLI commands in your own terminal:
+
+```sh
+aws configure sso --profile victorhqc-dev
+aws sso login --profile victorhqc-dev
+```
+
+If you need an access key instead, enter it at the prompts from `aws configure --profile victorhqc-dev` in your own terminal.
+This stores the key in `~/.aws/credentials`, outside the checkout. Restrict access to your user.
+Keep only `AWS_PROFILE`, `AWS_REGION`, and `AWS_BUCKET_NAME` for S3 in the local `.env`.
+Set the region and bucket to the development values.
+
+**Agent sessions.** Keep `~/.aws` (including the SSO cache) and the vault password inaccessible to the agent.
+Do not export credentials in the shell that starts the agent. Git ignore rules do not restrict file access.
+Run commands that need real credentials in your own terminal.
+
+**Existing checkouts.** Remove the `DEVELOPMENT_AWS_*` and `PRODUCTION_AWS_*` entries from `.cargo/config.toml` before the next Cargo command.
+Remove raw credentials, including session tokens, from local `.env` files, launcher scripts, and shell exports.
+Do this privately in each checkout. Do not print or diff old values in a shared session.
+If a key was exposed, revoke it and review access logs. Older Cargo build output can contain the old keys.
+Remove those artifacts and build caches before you share a build.
+
+**Production.** Keep the production key in the [deployment vault](#secrets), not in a local development profile.
 
 ## CLI Backoffice
 
@@ -298,6 +326,17 @@ cd deploy
 
 ansible-vault edit vault.yml
 ```
+
+For an S3 key rotation, update `vault_aws_access_key_id` and `vault_aws_secret_access_key` together.
+From the repository root, apply the new environment to the provisioned droplet:
+
+```sh
+./deploy/droplet.sh setup --tags api-env --ask-vault-pass
+```
+
+For the tunnel server, run `ansible-playbook playbooks/setup.yml --tags api-env --ask-vault-pass --ask-become-pass` from `deploy/`.
+The task writes the root-only service environment and restarts the API if the file changes.
+The routine `deploy` playbook does not update this file.
 
 ## Temporary DigitalOcean droplet
 
