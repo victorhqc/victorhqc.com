@@ -2,7 +2,7 @@
 
 resolver = "2"
 
-members = ["api", "core", "cli", "web"]
+members = ["api", "core", "cli", "desktop", "web"]
 
 [workspace.dependencies]
 
