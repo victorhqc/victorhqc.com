@@ -24,6 +24,25 @@ impl Collection {
         source_tag: &str,
         navigation_position: i64,
     ) -> Result<(), Error> {
+        Self::insert(conn, title, slug, source_tag, Some(navigation_position)).await
+    }
+
+    pub async fn append(
+        conn: &mut SqliteConnection,
+        title: &str,
+        slug: &str,
+        source_tag: &str,
+    ) -> Result<(), Error> {
+        Self::insert(conn, title, slug, source_tag, None).await
+    }
+
+    async fn insert(
+        conn: &mut SqliteConnection,
+        title: &str,
+        slug: &str,
+        source_tag: &str,
+        navigation_position: Option<i64>,
+    ) -> Result<(), Error> {
         let mut tx = conn
             .begin_with("BEGIN IMMEDIATE")
             .await
@@ -38,6 +57,7 @@ impl Collection {
             .fetch_one(&mut *tx)
             .await
             .context(CreateSnafu)?;
+        let navigation_position = navigation_position.unwrap_or(count);
         ensure!(
             (0..=count).contains(&navigation_position),
             InvalidPositionSnafu {
@@ -48,14 +68,9 @@ impl Collection {
 
         // SQLite checks position uniqueness after each row update.
         for position in (navigation_position..count).rev() {
-            sqlx::query(
-                "UPDATE collections SET navigation_position = ? WHERE navigation_position = ?",
-            )
-            .bind(position + 1)
-            .bind(position)
-            .execute(&mut *tx)
-            .await
-            .context(CreateSnafu)?;
+            set_position(&mut tx, position, position + 1)
+                .await
+                .context(CreateSnafu)?;
         }
 
         let inserted = sqlx::query(
@@ -73,6 +88,58 @@ impl Collection {
         ensure!(inserted.rows_affected() != 0, SlugInUseSnafu { slug });
 
         tx.commit().await.context(CreateSnafu)
+    }
+
+    pub async fn reorder(
+        conn: &mut SqliteConnection,
+        slug: &str,
+        position: i64,
+    ) -> Result<(), Error> {
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .context(ReorderSnafu)?;
+        let (current, count): (i64, i64) = sqlx::query_as(
+            "SELECT navigation_position, (SELECT COUNT(*) FROM collections)
+             FROM collections WHERE slug = ?",
+        )
+        .bind(slug)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(ReorderSnafu)?
+        .context(SlugNotFoundSnafu { slug })?;
+        ensure!(
+            (0..count).contains(&position),
+            InvalidReorderPositionSnafu {
+                position,
+                last: count - 1
+            }
+        );
+
+        if current != position {
+            // Move the vacant slot toward the destination without violating SQLite's UNIQUE constraint.
+            set_position(&mut tx, current, count)
+                .await
+                .context(ReorderSnafu)?;
+            if current < position {
+                for next in current + 1..=position {
+                    set_position(&mut tx, next, next - 1)
+                        .await
+                        .context(ReorderSnafu)?;
+                }
+            } else {
+                for next in (position..current).rev() {
+                    set_position(&mut tx, next, next + 1)
+                        .await
+                        .context(ReorderSnafu)?;
+                }
+            }
+            set_position(&mut tx, count, position)
+                .await
+                .context(ReorderSnafu)?;
+        }
+
+        tx.commit().await.context(ReorderSnafu)
     }
 
     pub async fn list(conn: &mut SqliteConnection) -> Result<Vec<Self>, Error> {
@@ -103,6 +170,15 @@ impl Collection {
     }
 }
 
+async fn set_position(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE collections SET navigation_position = ? WHERE navigation_position = ?")
+        .bind(to)
+        .bind(from)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 #[derive(Debug, Snafu)]
 pub enum Error {
     #[snafu(display("Failed to create collection: {source}"))]
@@ -113,6 +189,12 @@ pub enum Error {
     SlugInUse { slug: String },
     #[snafu(display("Navigation position {position} is out of range (expected 0..={count})"))]
     InvalidPosition { position: i64, count: i64 },
+    #[snafu(display("Failed to reorder collections: {source}"))]
+    Reorder { source: sqlx::Error },
+    #[snafu(display("No collection with slug '{slug}'"))]
+    SlugNotFound { slug: String },
+    #[snafu(display("Navigation position {position} is out of range (expected 0..={last})"))]
+    InvalidReorderPosition { position: i64, last: i64 },
     #[snafu(display("Failed to list collections: {source}"))]
     List { source: sqlx::Error },
     #[snafu(display("Failed to look up collection source tag: {source}"))]

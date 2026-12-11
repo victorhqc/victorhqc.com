@@ -6,8 +6,8 @@ use core_victorhqc_com::{
     sqlx::{Connection, SqliteConnection},
 };
 use gpui_kit::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Window,
     base::StyledExt,
     component::{
         ActiveTheme, Disableable,
@@ -15,16 +15,28 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputState},
         label::Label,
-        select::{SearchableVec, Select, SelectState},
+        select::{SearchableVec, Select, SelectItem, SelectState},
+        tag::Tag as TagPill,
         v_flex,
     },
     div,
     prelude::FluentBuilder,
-    px,
 };
 use rust_i18n::t;
 use std::{future::Future, sync::OnceLock};
 use tokio::runtime::{Builder, Runtime};
+
+gpui_kit::actions!(desktop, [CancelCreateCollection]);
+
+const CREATE_FORM_CONTEXT: &str = "CreateCollectionForm";
+
+pub(crate) fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        CancelCreateCollection,
+        Some(CREATE_FORM_CONTEXT),
+    )]);
+}
 
 pub fn catalog_view(
     db_url: String,
@@ -39,11 +51,11 @@ pub fn catalog_view(
             window,
             async move |view: gpui_kit::WeakEntity<CatalogView>, cx| {
                 let result = load.await;
-                let _ = view.update_in(cx, |view, window, cx| {
+                let _ = view.update_in(cx, |view, _, cx| {
                     match result {
                         Ok((collections, tags)) => {
                             view.collections = collections;
-                            view.form = Some(CreateForm::new(tags, window, cx));
+                            view.tags = Some(tags);
                         }
                         Err(error) => {
                             eprintln!("{error}");
@@ -58,8 +70,10 @@ pub fn catalog_view(
         CatalogView {
             db_url,
             locale,
+            tags: None,
             form: None,
             collections: Vec::new(),
+            scroll: ScrollHandle::new(),
             saving: false,
             error: None,
         }
@@ -85,11 +99,37 @@ fn query<T: Send + 'static>(
     })
 }
 
+#[derive(Clone)]
+struct SourceTag(String);
+
+impl SelectItem for SourceTag {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.0.clone().into()
+    }
+
+    fn value(&self) -> &String {
+        &self.0
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        Label::new(self.title()).id(format!("tag-option-{}", self.0))
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let mut name = self.0.chars().flat_map(char::to_lowercase);
+        query
+            .chars()
+            .flat_map(char::to_lowercase)
+            .all(|needle| name.any(|ch| ch == needle))
+    }
+}
+
 struct CreateForm {
     title: Entity<InputState>,
     slug: Entity<InputState>,
-    position: Entity<InputState>,
-    tag: Entity<SelectState<SearchableVec<String>>>,
+    tag: Entity<SelectState<SearchableVec<SourceTag>>>,
     has_tags: bool,
 }
 
@@ -98,20 +138,73 @@ impl CreateForm {
         Self {
             title: cx.new(|cx| InputState::new(window, cx)),
             slug: cx.new(|cx| InputState::new(window, cx)),
-            position: cx.new(|cx| InputState::new(window, cx)),
             has_tags: !tags.is_empty(),
             tag: cx.new(|cx| {
+                let tags: Vec<_> = tags.into_iter().map(SourceTag).collect();
                 SelectState::new(SearchableVec::new(tags), None, window, cx).searchable(true)
             }),
         }
     }
 }
 
+enum CatalogEdit {
+    Append {
+        title: String,
+        slug: String,
+        tag: String,
+    },
+    Move {
+        slug: String,
+        position: i64,
+    },
+}
+
+impl CatalogEdit {
+    async fn save(self, db_url: String) -> Result<Vec<Collection>, CollectionError> {
+        let mut conn = SqliteConnection::connect(&db_url)
+            .await
+            .map_err(|source| match self {
+                Self::Append { .. } => CollectionError::Create { source },
+                Self::Move { .. } => CollectionError::Reorder { source },
+            })?;
+        match self {
+            Self::Append { title, slug, tag } => {
+                Collection::append(&mut conn, &title, &slug, &tag).await?;
+            }
+            Self::Move { slug, position } => {
+                Collection::reorder(&mut conn, &slug, position).await?;
+            }
+        }
+        Collection::list(&mut conn).await
+    }
+}
+
+#[derive(Clone)]
+struct DraggedCollection {
+    slug: String,
+    title: SharedString,
+    position: i64,
+}
+
+impl Render for DraggedCollection {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        Label::new(self.title.clone())
+            .px_3()
+            .py_2()
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded_md()
+    }
+}
+
 struct CatalogView {
     db_url: String,
     locale: &'static str,
+    tags: Option<Vec<String>>,
     form: Option<CreateForm>,
     collections: Vec<Collection>,
+    scroll: ScrollHandle,
     saving: bool,
     error: Option<SharedString>,
 }
@@ -121,45 +214,62 @@ impl CatalogView {
         t!(key, locale = self.locale).into_owned().into()
     }
 
+    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tags) = &self.tags {
+            let form = CreateForm::new(tags.clone(), window, cx);
+            form.title.update(cx, |title, cx| title.focus(window, cx));
+            self.form = Some(form);
+            self.error = None;
+            self.scroll.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
+    fn cancel_form(&mut self, cx: &mut Context<Self>) {
+        if !self.saving {
+            self.form = None;
+            self.error = None;
+            cx.notify();
+        }
+    }
+
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_ref().filter(|_| !self.saving) else {
             return;
         };
         let title = form.title.read(cx).value().trim().to_owned();
         let slug = form.slug.read(cx).value().trim().to_owned();
-        let tag = form.tag.read(cx).selected_value().cloned();
-        let position = form.position.read(cx).value().trim().parse::<i64>();
-        let (tag, position) = match (title.is_empty() || slug.is_empty(), tag, position) {
-            (false, Some(tag), Ok(position)) => (tag, position),
-            (true, _, _) => return self.show_error("required_fields", cx),
-            (_, None, _) => return self.show_error("required_tag", cx),
-            (_, _, Err(_)) => return self.show_error("required_position", cx),
+        if title.is_empty() || slug.is_empty() {
+            return self.show_error("required_fields", cx);
+        }
+        let Some(tag) = form.tag.read(cx).selected_value().cloned() else {
+            return self.show_error("required_tag", cx);
         };
+        self.edit(CatalogEdit::Append { title, slug, tag }, window, cx);
+    }
+
+    fn edit(&mut self, edit: CatalogEdit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         self.error = None;
         self.saving = true;
         cx.notify();
 
-        let db_url = self.db_url.clone();
-        let save = query(cx, async move {
-            let mut conn = SqliteConnection::connect(&db_url)
-                .await
-                .map_err(|source| CollectionError::Create { source })?;
-            Collection::create(&mut conn, &title, &slug, &tag, position).await?;
-            Collection::list(&mut conn).await
-        });
+        let append = matches!(&edit, CatalogEdit::Append { .. });
+        let save = query(cx, edit.save(self.db_url.clone()));
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
-            let _ = view.update_in(cx, |view, window, cx| {
+            let _ = view.update_in(cx, |view, _, cx| {
                 view.saving = false;
                 let saved = matches!(&result, Ok(_) | Err(CollectionError::List { .. }));
                 match result {
                     Ok(collections) => view.collections = collections,
                     Err(error) => view.error = Some(view.save_error(error)),
                 }
-                if saved && let Some(form) = &view.form {
-                    for field in [&form.title, &form.slug, &form.position] {
-                        field.update(cx, |input, cx| input.set_value("", window, cx));
-                    }
+                if saved && append {
+                    view.form = None;
+                    view.scroll.scroll_to_bottom();
                 }
                 cx.notify();
             });
@@ -176,14 +286,15 @@ impl CatalogView {
         match error {
             CollectionError::InactiveSourceTag { .. } => self.text("inactive_tag"),
             CollectionError::SlugInUse { .. } => self.text("slug_in_use"),
-            CollectionError::InvalidPosition { count, .. } => {
-                t!("position_out_of_range", locale = self.locale, count = count)
-                    .into_owned()
-                    .into()
-            }
             CollectionError::List { .. } => {
                 eprintln!("{error}");
                 self.text("list_failed")
+            }
+            CollectionError::Reorder { .. }
+            | CollectionError::SlugNotFound { .. }
+            | CollectionError::InvalidReorderPosition { .. } => {
+                eprintln!("{error}");
+                self.text("move_failed")
             }
             _ => {
                 eprintln!("{error}");
@@ -206,13 +317,10 @@ impl CatalogView {
                 )
         };
         let no_matches = self.text("no_tag_matches");
-        let position_help = t!(
-            "position_help",
-            locale = self.locale,
-            count = self.collections.len(),
-        );
         v_flex()
             .gap_3()
+            .key_context(CREATE_FORM_CONTEXT)
+            .on_action(cx.listener(|view, _: &CancelCreateCollection, _, cx| view.cancel_form(cx)))
             .child(Label::new(self.text("create_collection")).font_semibold())
             .child(field("title", &form.title))
             .child(field("slug", &form.slug))
@@ -226,83 +334,136 @@ impl CatalogView {
                             .accessibility_label(self.text("source_tag"))
                             .placeholder(self.text("choose_tag"))
                             .search_placeholder(self.text("search_tags"))
-                            .empty(move |_, _| Label::new(no_matches.clone()).p_2())
+                            .empty(move |_, _| {
+                                Label::new(no_matches.clone()).id("no-tag-matches").p_2()
+                            })
                             .disabled(self.saving || !form.has_tags),
                     ),
             )
-            .child(field("position", &form.position))
-            .child(Label::new(position_help.into_owned()).text_sm())
             .when(!form.has_tags, |this| {
                 this.child(Label::new(self.text("no_active_tags")))
             })
             .child(
-                Button::new("create-collection")
-                    .primary()
-                    .label(self.text(if self.saving {
-                        "saving"
-                    } else {
-                        "create_collection"
-                    }))
-                    .disabled(self.saving || !form.has_tags)
-                    .on_click(cx.listener(|view, _, window, cx| view.create(window, cx))),
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel-collection")
+                            .secondary()
+                            .label(self.text("cancel"))
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|view, _, _, cx| view.cancel_form(cx))),
+                    )
+                    .child(
+                        Button::new("create-collection")
+                            .primary()
+                            .label(self.text(if self.saving {
+                                "saving"
+                            } else {
+                                "create_collection"
+                            }))
+                            .disabled(self.saving || !form.has_tags)
+                            .on_click(cx.listener(|view, _, window, cx| view.create(window, cx))),
+                    ),
             )
     }
 
-    fn collection_row(&self, collection: &Collection, cx: &App) -> impl IntoElement {
+    fn collection_row(&self, collection: &Collection, cx: &Context<Self>) -> impl IntoElement {
         let title = t!(
             "collection_title",
             locale = self.locale,
             position = collection.navigation_position,
             title = &collection.title,
         );
-        let details = t!(
-            "collection_details",
-            locale = self.locale,
-            slug = &collection.slug,
-            tag = &collection.source_tag,
-        );
-        div()
+        let position = collection.navigation_position;
+        let payload = DraggedCollection {
+            slug: collection.slug.clone(),
+            title: collection.title.clone().into(),
+            position,
+        };
+        h_flex()
             .id(format!("row-{}", collection.slug))
+            .gap_3()
             .px_3()
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
+            .when(!self.saving, |row| {
+                row.cursor_move()
+                    .on_drag(payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                    .drag_over::<DraggedCollection>(move |style, drag, _, cx| {
+                        if drag.position == position {
+                            style
+                        } else {
+                            style.bg(cx.theme().accent)
+                        }
+                    })
+                    .on_drop(
+                        cx.listener(move |view, drag: &DraggedCollection, window, cx| {
+                            if drag.position != position {
+                                view.edit(
+                                    CatalogEdit::Move {
+                                        slug: drag.slug.clone(),
+                                        position,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
+            })
             .child(
-                Label::new(title.into_owned())
-                    .id(format!("collection-{}", collection.slug))
-                    .font_semibold(),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Label::new(title.into_owned())
+                            .id(format!("collection-{}", collection.slug))
+                            .font_semibold(),
+                    )
+                    .child(Label::new(format!("/{}", collection.slug)).text_sm()),
             )
             .child(
-                Label::new(details.into_owned())
-                    .id("collection-details")
-                    .text_sm(),
+                TagPill::secondary()
+                    .rounded_full()
+                    .child(Label::new(collection.source_tag.clone()).id("source-tag-pill")),
             )
             .when(collection.is_landing, |this| {
                 this.child(Label::new(self.text("landing_collection")).text_sm())
             })
     }
 
-    fn render_collections(&self, cx: &App) -> impl IntoElement {
-        v_flex()
-            .h_full()
+    fn render_collections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("collections")
             .flex_1()
+            .min_h_0()
             .min_w_0()
-            .child(Label::new(self.text("collections")).font_semibold())
-            .child(
-                div()
-                    .id("collections")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .when(self.collections.is_empty(), |this| {
-                        this.child(Label::new(self.text("empty_collections")).p_3())
-                    })
-                    .children(
-                        self.collections
-                            .iter()
-                            .map(|collection| self.collection_row(collection, cx)),
-                    ),
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .when(self.collections.is_empty(), |this| {
+                this.child(Label::new(self.text("empty_collections")).p_3())
+            })
+            .children(
+                self.collections
+                    .iter()
+                    .map(|collection| self.collection_row(collection, cx)),
             )
+            .child(div().id("collection-list-footer").p_3().map(|footer| {
+                if let Some(form) = &self.form {
+                    footer.child(self.render_form(form, cx))
+                } else {
+                    footer.child(
+                        Button::new("add-collection")
+                            .primary()
+                            .label(self.text("add_collection"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_form(window, cx);
+                            })),
+                    )
+                }
+            }))
     }
 }
 
@@ -319,8 +480,7 @@ impl Render for CatalogView {
                     .text_2xl()
                     .font_semibold(),
             )
-            .child(Label::new(self.text("local_only")))
-            .when(self.form.is_none() && self.error.is_none(), |this| {
+            .when(self.tags.is_none() && self.error.is_none(), |this| {
                 this.child(Label::new(self.text("loading")))
             })
             .when_some(self.error.clone(), |this, error| {
@@ -330,24 +490,8 @@ impl Render for CatalogView {
                         .text_color(cx.theme().danger),
                 )
             })
-            .when_some(self.form.as_ref(), |this, form| {
-                this.child(
-                    h_flex()
-                        .items_start()
-                        .gap_5()
-                        .flex_1()
-                        .min_h_0()
-                        .child(
-                            div()
-                                .id("creation")
-                                .h_full()
-                                .overflow_y_scroll()
-                                .w(px(270.))
-                                .flex_shrink_0()
-                                .child(self.render_form(form, cx)),
-                        )
-                        .child(self.render_collections(cx)),
-                )
+            .when(self.tags.is_some(), |this| {
+                this.child(self.render_collections(cx))
             })
     }
 }

@@ -83,13 +83,19 @@ cargo build -p cli-victorhqc-com
 ./target/debug/cli-victorhqc-com collection list
 ./target/debug/cli-victorhqc-com collection create \
   --title "Travel Photos" --slug travel-photos --source-tag travel --position 1
+./target/debug/cli-victorhqc-com collection reorder --slug travel-photos --position 0
 ```
 
 `collection list` writes a JSON array in navigation order. The source tag for
 `collection create` must exist and be active. Position `0` inserts first, and
 the current collection count inserts last. An occupied position shifts the
 collection at that position and all later collections one place. The landing
-collection does not change. Neither command uses S3 or publishes changes.
+collection does not change.
+
+`collection reorder` moves an existing collection to its final position. Use
+`0` for the first position and the collection count minus `1` for the last.
+The command does not prompt or change the landing collection. These commands
+do not use S3 or publish changes.
 
 ### Manage local collections on macOS
 
@@ -101,10 +107,13 @@ catalog migrations before you open it.
 SQLX_OFFLINE=true cargo run --locked -p desktop
 ```
 
-In the app, enter a title, a URL slug, and a navigation position. Select an
-active source tag. Click **Create collection** to save to the local catalog.
-Then run `collection list` with the CLI to read the same catalog. The app
-does not upload photos or publish the catalog.
+1. Click **Add collection** at the end of the list.
+2. Enter a title and a URL slug. Search for an active source tag and select it.
+3. Click **Create collection**. The new collection appears last in the list.
+4. Drag a row onto another row to move it to that position.
+5. Run `collection list` with the CLI to read the same catalog.
+
+The app does not upload photos or publish the catalog.
 
 The app uses the first supported macOS language preference: English or Spanish
 (Mexico). If neither language is in the list, the app uses English. Both
@@ -113,10 +122,10 @@ translations are in `desktop/locales/collections.yml`.
 Run the macOS collection tests from the repository root. The integration tests
 use a temporary SQLite catalog and the separately built CLI binary.
 
-The create test runs the app workflow with no AWS environment variables and a
-temporary home directory. It uses `/usr/bin/cc` to build a guard that blocks IP
-sockets and subprocess launches. The test fails on an attempt even if both
-clients list the collection.
+The create and drag tests run the app with no AWS environment variables and a
+temporary home directory. The tests use `/usr/bin/cc` to build a guard that
+blocks IP sockets and subprocess launches. The tests fail on an attempt even
+if both clients show the expected order.
 
 ```sh
 SQLX_OFFLINE=true cargo build --locked -p cli-victorhqc-com

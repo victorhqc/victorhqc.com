@@ -17,6 +17,14 @@ pub enum Command {
     },
     /// List collections in navigation order as JSON.
     List,
+    /// Move an existing collection to a new navigation position.
+    Reorder {
+        #[arg(long)]
+        slug: String,
+        /// Zero-based final position (0 first, current collection count minus 1 last).
+        #[arg(long, allow_negative_numbers = true)]
+        position: i64,
+    },
 }
 
 pub async fn run(
@@ -31,6 +39,7 @@ pub async fn run(
             position,
         } => Collection::create(conn, &title, &slug, &source_tag, position).await?,
         Command::List => println!("{}", serde_json::to_string(&Collection::list(conn).await?)?),
+        Command::Reorder { slug, position } => Collection::reorder(conn, &slug, position).await?,
     }
     Ok(())
 }

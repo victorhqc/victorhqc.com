@@ -17,7 +17,7 @@
 
 __attribute__((constructor))
 static void mark_guard_active(void) {
-    setenv("DESKTOP_TEST_CREATE_WORKFLOW_GUARD", "active", 1);
+    setenv("DESKTOP_TEST_WORKFLOW_GUARD", "active", 1);
 }
 
 static int guarded_socket(int domain, int type, int protocol) {

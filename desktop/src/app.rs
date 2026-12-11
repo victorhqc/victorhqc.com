@@ -31,7 +31,7 @@ pub fn run() -> ExitCode {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
-            gpui_kit::init(cx);
+            crate::init(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
             let title: SharedString = t!("app_title").into_owned().into();
