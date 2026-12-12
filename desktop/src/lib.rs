@@ -2,6 +2,9 @@
 
 mod app;
 mod collections;
+mod icons;
+mod photos;
+mod thumbnails;
 
 pub use app::run;
 pub use collections::catalog_view;

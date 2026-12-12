@@ -1,4 +1,4 @@
-use core_victorhqc_com::photo::is_supported_source;
+use super::is_supported_source;
 use fuji::exif::{
     ExifData,
     json::{Error as JsonError, JsonValue},
@@ -30,18 +30,16 @@ pub fn read_metadata(img_path: &Path) -> Result<Vec<ExifData>, Error> {
         .arg("-a")
         .arg("-m")
         .arg("-j")
+        .arg("--")
         .arg(img_path)
         .output()
         .context(ExiftoolSnafu)?;
 
     if output.status.success() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        let json = json.as_array().unwrap().first().unwrap();
-        let value = JsonValue(json.clone());
-        let result: Vec<ExifData> = value.try_into().context(JsonSnafu)?;
-
-        Ok(result)
+        let records: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).context(DecodeSnafu)?;
+        let value = JsonValue(records.into_iter().next().context(NoRecordSnafu)?);
+        value.try_into().context(JsonSnafu)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -89,6 +87,12 @@ pub enum Error {
     #[snafu(display("Something went wrong while running exiftool: {}", stderr))]
     Stderr { stderr: String },
 
-    #[snafu(display("Failed to parse JSON: {:?}", source))]
+    #[snafu(display("ExifTool returned invalid JSON: {source}"))]
+    Decode { source: serde_json::Error },
+
+    #[snafu(display("ExifTool returned no record for the source"))]
+    NoRecord,
+
+    #[snafu(display("Failed to parse EXIF metadata: {:?}", source))]
     Json { source: JsonError },
 }

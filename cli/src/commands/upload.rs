@@ -1,5 +1,4 @@
 use crate::{
-    exiftool,
     photo::{
         output::print_prepared,
         prepare::{finish_build, start_build},
@@ -8,10 +7,12 @@ use crate::{
 };
 use core_victorhqc_com::{
     aws::S3,
-    photo::upload::{PhotoUpload, UploadTarget, upload_photo},
+    photo::{
+        exiftool::read_metadata,
+        upload::{PhotoUpload, UploadTarget, parse_upload_tags, upload_photo},
+    },
     sqlx::SqlitePool,
 };
-use itertools::Itertools;
 use std::{error::Error, path::Path};
 
 pub enum Request<'a> {
@@ -32,7 +33,7 @@ pub async fn run(
     s3: &S3,
     request: Request<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    let exif = exiftool::spawn::read_metadata(source)?;
+    let exif = read_metadata(source)?;
     let build = start_build(source);
 
     let (target, interactive, recipe_name) = match request {
@@ -47,19 +48,18 @@ pub async fn run(
                     capture("🏷️  Please, type the tags for this photograph: "),
                 )
             });
-            let tags = tags
-                .split(',')
-                .map(|tag| tag.trim().to_lowercase())
-                .filter(|tag| !tag.is_empty())
-                .unique()
-                .collect();
+            let tags = parse_upload_tags(&tags);
             (UploadTarget::New { title, tags }, interactive, recipe_name)
         }
         Request::Replace {
             id,
             non_interactive,
             recipe_name,
-        } => (UploadTarget::Replace { id }, !non_interactive, recipe_name),
+        } => (
+            UploadTarget::Replace { id: id.to_owned() },
+            !non_interactive,
+            recipe_name,
+        ),
     };
 
     let prepared = finish_build(build).await?;

@@ -31,16 +31,24 @@ pub struct PhotoUpload<'a> {
     pub prepared: PreparedPhoto,
 }
 
-pub enum UploadTarget<'a> {
+pub enum UploadTarget {
     New { title: String, tags: Vec<String> },
-    Replace { id: &'a str },
+    Replace { id: String },
+}
+
+pub fn parse_upload_tags(tags: &str) -> Vec<String> {
+    tags.split(',')
+        .map(|tag| tag.trim().to_lowercase())
+        .filter(|tag| !tag.is_empty())
+        .unique()
+        .collect()
 }
 
 pub async fn upload_photo(
     pool: &SqlitePool,
     storage: &S3,
     upload: PhotoUpload<'_>,
-    target: UploadTarget<'_>,
+    target: UploadTarget,
     recipe_name: impl FnOnce() -> Option<String>,
 ) -> Result<String, Error> {
     let PhotoUpload {
@@ -63,7 +71,9 @@ pub async fn upload_photo(
             (photo, Some(tags))
         }
         UploadTarget::Replace { id } => {
-            let mut photo = Photo::find_by_id(&mut tx, id).await.context(CatalogSnafu)?;
+            let mut photo = Photo::find_by_id(&mut tx, &id)
+                .await
+                .context(CatalogSnafu)?;
             photo
                 .update_file(source, &prepared.orientation)
                 .context(PhotoInputSnafu)?;
@@ -127,12 +137,15 @@ async fn transfer_and_record(
         .map(|output| (output.variant.clone(), VariantMeasurements::from(output)))
         .collect();
 
-    let mut outcome = Ok(());
-    for (_, variants) in &variants
+    let groups: Vec<Vec<_>> = variants
         .into_iter()
         .chunk_by(|output| output.variant.size.clone())
-    {
-        let results = join_all(variants.map(|output| async move {
+        .into_iter()
+        .map(|(_, group)| group.collect())
+        .collect();
+    let mut outcome = Ok(());
+    for group in groups {
+        let results = join_all(group.into_iter().map(|output| async move {
             let (ImageVariant { size, kind }, bytes) = output.into_parts();
             storage
                 .upload_to_aws_s3((photo, &size, &kind), bytes)

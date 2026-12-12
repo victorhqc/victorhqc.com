@@ -1,3 +1,4 @@
+use crate::{app::run_in_background, icons::DesktopIcon};
 use core_victorhqc_com::{
     models::{
         collection::{Collection, Error as CollectionError},
@@ -6,36 +7,37 @@ use core_victorhqc_com::{
     sqlx::{Connection, SqliteConnection},
 };
 use gpui_kit::{
-    App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyBinding, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Task, Window,
+    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window,
     base::StyledExt,
     component::{
-        ActiveTheme, Disableable,
+        ActiveTheme, Disableable, IconName, Sizable, TitleBar,
         button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputState},
         label::Label,
         select::{SearchableVec, Select, SelectItem, SelectState},
+        sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
         tag::Tag as TagPill,
         v_flex,
     },
     div,
     prelude::FluentBuilder,
+    px,
 };
 use rust_i18n::t;
-use std::{future::Future, sync::OnceLock};
-use tokio::runtime::{Builder, Runtime};
 
-gpui_kit::actions!(desktop, [CancelCreateCollection]);
+gpui_kit::actions!(desktop, [CancelCreateCollection, ToggleSidebar]);
 
 const CREATE_FORM_CONTEXT: &str = "CreateCollectionForm";
+const SIDEBAR_WIDTH: gpui_kit::Pixels = px(152.);
 
 pub(crate) fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
-        "escape",
-        CancelCreateCollection,
-        Some(CREATE_FORM_CONTEXT),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new("escape", CancelCreateCollection, Some(CREATE_FORM_CONTEXT)),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+    ]);
 }
 
 pub fn catalog_view(
@@ -45,8 +47,13 @@ pub fn catalog_view(
     cx: &mut App,
 ) -> Entity<impl Render + use<>> {
     cx.new(|cx| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let restore_focus = cx.on_focus_lost(window, |view: &mut CatalogView, window, cx| {
+            view.focus.focus(window, cx);
+        });
         let url = db_url.clone();
-        let load = query(cx, async move { open_catalog(&url).await });
+        let load = run_in_background(cx, async move { open_catalog(&url).await });
         cx.spawn_in(
             window,
             async move |view: gpui_kit::WeakEntity<CatalogView>, cx| {
@@ -73,6 +80,11 @@ pub fn catalog_view(
             tags: None,
             form: None,
             collections: Vec::new(),
+            photos: None,
+            destination: Destination::Collections,
+            sidebar_collapsed: false,
+            focus,
+            _restore_focus: restore_focus,
             scroll: ScrollHandle::new(),
             saving: false,
             error: None,
@@ -85,18 +97,6 @@ async fn open_catalog(db_url: &str) -> gpui_kit::Result<(Vec<Collection>, Vec<St
     let collections = Collection::list(&mut conn).await?;
     let tags = Tag::list_active_names(&mut conn).await?;
     Ok((collections, tags))
-}
-
-fn query<T: Send + 'static>(
-    cx: &App,
-    operation: impl Future<Output = T> + Send + 'static,
-) -> Task<T> {
-    cx.background_spawn(async move {
-        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-        RUNTIME
-            .get_or_init(|| Builder::new_current_thread().enable_all().build().unwrap())
-            .block_on(operation)
-    })
 }
 
 #[derive(Clone)]
@@ -198,12 +198,39 @@ impl Render for DraggedCollection {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Collections,
+    Photos,
+}
+
+impl Destination {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Collections => "collections",
+            Self::Photos => "photos",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Collections => IconName::Folder,
+            Self::Photos => IconName::GalleryVerticalEnd,
+        }
+    }
+}
+
 struct CatalogView {
     db_url: String,
     locale: &'static str,
     tags: Option<Vec<String>>,
     form: Option<CreateForm>,
     collections: Vec<Collection>,
+    photos: Option<Entity<crate::photos::PhotosView>>,
+    destination: Destination,
+    sidebar_collapsed: bool,
+    focus: FocusHandle,
+    _restore_focus: Subscription,
     scroll: ScrollHandle,
     saving: bool,
     error: Option<SharedString>,
@@ -212,6 +239,23 @@ struct CatalogView {
 impl CatalogView {
     fn text(&self, key: &str) -> SharedString {
         t!(key, locale = self.locale).into_owned().into()
+    }
+
+    fn navigate(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
+        if destination == Destination::Photos && self.photos.is_none() {
+            let photos = cx.new(|cx| {
+                crate::photos::PhotosView::new(self.db_url.clone(), self.locale, window, cx)
+            });
+            cx.observe(&photos, |_, _, cx| cx.notify()).detach();
+            self.photos = Some(photos);
+        }
+        self.destination = destination;
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
     }
 
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -257,7 +301,7 @@ impl CatalogView {
         cx.notify();
 
         let append = matches!(&edit, CatalogEdit::Append { .. });
-        let save = query(cx, edit.save(self.db_url.clone()));
+        let save = run_in_background(cx, edit.save(self.db_url.clone()));
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
             let _ = view.update_in(cx, |view, _, cx| {
@@ -457,6 +501,7 @@ impl CatalogView {
                     footer.child(
                         Button::new("add-collection")
                             .primary()
+                            .icon(DesktopIcon::Plus)
                             .label(self.text("add_collection"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_form(window, cx);
@@ -465,33 +510,125 @@ impl CatalogView {
                 }
             }))
     }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon, label) = if self.sidebar_collapsed {
+            (DesktopIcon::PanelLeftOpen, "open_sidebar")
+        } else {
+            (DesktopIcon::PanelLeftClose, "close_sidebar")
+        };
+        let label = self.text(label);
+        let toggle = Button::new("toggle-sidebar")
+            .ghost()
+            .small()
+            .icon(icon)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx)));
+        let detail = self.photos.as_ref().filter(|photos| {
+            self.destination == Destination::Photos && photos.read(cx).is_detail()
+        });
+        let controls = h_flex()
+            .pl(px(80.))
+            .pr_1()
+            .h_full()
+            .when(!self.sidebar_collapsed, |bar| {
+                bar.w(SIDEBAR_WIDTH).bg(cx.theme().sidebar)
+            })
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
+            .child(toggle)
+            .when_some(detail.cloned(), |controls, photos| {
+                let back = self.text("back_to_photos");
+                controls.child(
+                    Button::new("back-to-photos")
+                        .ghost()
+                        .small()
+                        .icon(DesktopIcon::ArrowLeft)
+                        .accessibility_label(back.clone())
+                        .tooltip(back)
+                        .on_click(move |_, _, cx| {
+                            photos.update(cx, |view, cx| view.back_to_list(cx))
+                        }),
+                )
+            });
+        TitleBar::new().pl_0().child(
+            h_flex().h_full().child(controls).child(
+                Label::new(self.text("app_title"))
+                    .id("window-title")
+                    .ml_5()
+                    .font_semibold(),
+            ),
+        )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu = SidebarMenu::new().children(
+            [Destination::Collections, Destination::Photos].map(|destination| {
+                SidebarMenuItem::new(self.text(destination.label()))
+                    .icon(destination.icon())
+                    .active(destination == self.destination)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.navigate(destination, window, cx);
+                    }))
+            }),
+        );
+        Sidebar::new("destinations").w(SIDEBAR_WIDTH).child(menu)
+    }
+
+    fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .gap_4()
+            .p_5()
+            .child(
+                Label::new(self.text(match self.destination {
+                    Destination::Collections => "app_title",
+                    Destination::Photos => "photos",
+                }))
+                .id("heading")
+                .text_2xl()
+                .font_semibold(),
+            )
+            .map(|content| match self.destination {
+                Destination::Photos => content.children(self.photos.clone()),
+                Destination::Collections => content
+                    .when_some(self.error.clone(), |content, error| {
+                        content.child(
+                            Label::new(error)
+                                .id("catalog-error")
+                                .text_color(cx.theme().danger),
+                        )
+                    })
+                    .when(self.tags.is_some(), |content| {
+                        content.child(self.render_collections(cx))
+                    })
+                    .when(self.tags.is_none() && self.error.is_none(), |content| {
+                        content.child(Label::new(self.text("loading")))
+                    }),
+            })
+    }
 }
 
 impl Render for CatalogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .size_full()
-            .gap_4()
-            .p_5()
             .bg(cx.theme().background)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| view.toggle_sidebar(cx)))
+            .child(self.render_title_bar(cx))
             .child(
-                Label::new(self.text("app_title"))
-                    .id("heading")
-                    .text_2xl()
-                    .font_semibold(),
+                h_flex()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .when(!self.sidebar_collapsed, |body| {
+                        body.child(self.render_sidebar(cx))
+                    })
+                    .child(self.render_content(cx)),
             )
-            .when(self.tags.is_none() && self.error.is_none(), |this| {
-                this.child(Label::new(self.text("loading")))
-            })
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    Label::new(error)
-                        .id("catalog-error")
-                        .text_color(cx.theme().danger),
-                )
-            })
-            .when(self.tags.is_some(), |this| {
-                this.child(self.render_collections(cx))
-            })
     }
 }

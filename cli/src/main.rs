@@ -2,7 +2,6 @@
 extern crate log;
 
 mod commands;
-mod exiftool;
 mod photo;
 mod utils;
 

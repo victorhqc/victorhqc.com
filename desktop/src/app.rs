@@ -1,9 +1,10 @@
 use gpui_kit::{
-    Bounds, KeyBinding, Menu, MenuItem, SharedString, TitlebarOptions, WindowBounds, WindowOptions,
-    component as gpui_component, px, size,
+    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, SharedString, Task, TitlebarOptions,
+    WindowBounds, WindowOptions, component as gpui_component, px, size,
 };
 use rust_i18n::t;
-use std::{cell::Cell, process::ExitCode, rc::Rc};
+use std::{cell::Cell, future::Future, process::ExitCode, rc::Rc, sync::OnceLock};
+use tokio::runtime::{Builder, Runtime};
 
 gpui_kit::actions!(desktop, [Quit]);
 
@@ -47,7 +48,7 @@ pub fn run() -> ExitCode {
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some(title),
-                    ..Default::default()
+                    ..gpui_component::TitleBar::title_bar_options()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -55,7 +56,7 @@ pub fn run() -> ExitCode {
                     cx,
                 ))),
                 window_min_size: Some(size(px(620.), px(440.))),
-                ..Default::default()
+                ..gpui_component::TitleBar::window_options()
             };
             match gpui_kit::open_window(options, cx, move |window, cx| {
                 crate::catalog_view(db_url, locale, window, cx)
@@ -80,4 +81,44 @@ fn catalog_url() -> Result<String, &'static str> {
         }
     }
     std::env::var("DATABASE_URL").map_err(|_| "catalog_url_missing")
+}
+
+pub(crate) fn run_in_background<T: Send + 'static>(
+    cx: &App,
+    operation: impl Future<Output = T> + Send + 'static,
+) -> Task<T> {
+    cx.background_spawn(async move { run_io(operation) })
+}
+
+fn run_io<T: Send + 'static>(operation: impl Future<Output = T> + Send + 'static) -> T {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    let runtime = RUNTIME.get_or_init(|| {
+        // Debug builds of the S3 endpoint resolver outgrow macOS dispatch worker stacks.
+        Builder::new_multi_thread()
+            .thread_stack_size(2 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("initialize desktop I/O runtime")
+    });
+    runtime
+        .block_on(runtime.spawn(operation))
+        .expect("desktop I/O task failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    #[test]
+    fn io_is_polled_off_the_small_dispatch_stack() {
+        thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let io_thread = super::run_io(async { thread::current().id() });
+                assert_ne!(thread::current().id(), io_thread);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
