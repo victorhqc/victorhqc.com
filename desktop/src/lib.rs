@@ -2,7 +2,7 @@
 
 mod app;
 mod collections;
-mod icons;
+mod components;
 mod photos;
 mod thumbnails;
 

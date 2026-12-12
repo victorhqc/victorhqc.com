@@ -1,4 +1,4 @@
-use crate::thumbnails::ThumbnailState;
+use crate::{components::compact_tag, thumbnails::ThumbnailState};
 use core_victorhqc_com::{
     models::{photo::Photo, tag::Tag},
     sqlx::SqliteConnection,
@@ -7,10 +7,7 @@ use gpui_kit::{
     App, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
     base::StyledExt,
-    component::{
-        ActiveTheme, button::Button, h_flex, label::Label, tag::Tag as TagPill, tooltip::Tooltip,
-        v_flex,
-    },
+    component::{ActiveTheme, button::Button, h_flex, label::Label, tooltip::Tooltip, v_flex},
     div,
     prelude::FluentBuilder,
     px,
@@ -99,13 +96,9 @@ impl PhotoCard {
                     .tooltip(move |window, cx| Tooltip::new(filename.clone()).build(window, cx)),
             )
             .when(!self.tags.is_empty(), |details| {
-                details.child(h_flex().flex_wrap().gap_1().children(
+                details.child(h_flex().w_full().flex_wrap().gap_1().children(
                     self.tags.iter().enumerate().map(|(index, tag)| {
-                        div().id(index).child(
-                            TagPill::secondary()
-                                .rounded_full()
-                                .child(Label::new(tag.clone()).id("photo-tag")),
-                        )
+                        div().id(index).max_w_full().child(compact_tag(tag, cx))
                     }),
                 ))
             })

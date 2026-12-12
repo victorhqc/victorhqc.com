@@ -11,11 +11,13 @@ pub(crate) enum DesktopIcon {
 impl DesktopIcon {
     fn svg(&self) -> &'static [u8] {
         match self {
-            DesktopIcon::ArrowLeft => include_bytes!("../assets/icons/arrow-left.svg"),
-            DesktopIcon::PanelLeftClose => include_bytes!("../assets/icons/panel-left-close.svg"),
-            DesktopIcon::PanelLeftOpen => include_bytes!("../assets/icons/panel-left-open.svg"),
-            DesktopIcon::Plus => include_bytes!("../assets/icons/plus.svg"),
-            DesktopIcon::LoaderPinwheel => include_bytes!("../assets/icons/loader-pinwheel.svg"),
+            DesktopIcon::ArrowLeft => include_bytes!("../../assets/icons/arrow-left.svg"),
+            DesktopIcon::PanelLeftClose => {
+                include_bytes!("../../assets/icons/panel-left-close.svg")
+            }
+            DesktopIcon::PanelLeftOpen => include_bytes!("../../assets/icons/panel-left-open.svg"),
+            DesktopIcon::Plus => include_bytes!("../../assets/icons/plus.svg"),
+            DesktopIcon::LoaderPinwheel => include_bytes!("../../assets/icons/loader-pinwheel.svg"),
         }
     }
 }

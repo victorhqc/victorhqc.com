@@ -11,10 +11,11 @@ use core_victorhqc_com::{
     photo::prepare_photo,
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
 };
+use gpui_apple::AppleTextSystem;
 use gpui_kit::{
     AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, TestAppContext, Window,
     base::{Root, test_support::texts},
-    component::{ActiveTheme, ThemeMode},
+    component::{ActiveTheme, Theme, ThemeMode},
     px, size,
     test::{TestAppContextExt, TestWindowExt},
 };
@@ -463,6 +464,126 @@ fn wait_for_recorded(
     });
 }
 
+#[test]
+fn recognize_the_same_tag_across_views() {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE collections SET source_tag = 'film' WHERE slug = 'street'");
+    let recorder = SceneRecorder::default();
+    let mut app = recorder.app_with_text_system(AppleTextSystem::new());
+    let handle = open_recorded_photos(&catalog.db_url, &mut app);
+
+    app.update_window(handle, |_, window, cx| {
+        let check_film = |container: &'static str, window: &mut Window, cx: &mut gpui_kit::App| {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, Some(window), cx);
+                window.render_frame(cx);
+                let row = window.within(container);
+                let tags = row.find_all("catalog-tag");
+                let film = tags.iter().find(|tag| tag.value() == Some("film")).unwrap();
+                assert!(film.visible());
+                let scale = window.scale_factor();
+                let frame = film
+                    .bounds()
+                    .extend(gpui_kit::Edges {
+                        left: px(7.),
+                        right: px(7.),
+                        top: px(3.),
+                        bottom: px(3.),
+                    })
+                    .scale(scale);
+                let quads = window.painted_quads();
+                let border = quads
+                    .iter()
+                    .find(|quad| {
+                        quad.bounds == frame && quad.border_widths.top == px(1.).scale(scale)
+                    })
+                    .expect("expected a compact border around film");
+                assert_eq!(
+                    border.corner_radii,
+                    gpui_kit::Corners::all(px(4.).scale(scale))
+                );
+                assert_eq!(border.border_color, cx.theme().foreground.opacity(0.15));
+                let ratio = recorder.minimum_text_contrast(window, film.bounds());
+                assert!(
+                    ratio >= 4.5,
+                    "film contrast {ratio}:1 in {container} ({mode:?})"
+                );
+            }
+        };
+        check_film("photo-tagged", window, cx);
+        click_destination(window, "Collections", cx);
+        check_film("row-street", window, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn fit_tags_in_a_narrow_card(cx: &mut TestAppContext) {
+    const LONG: &str = "winterphotographyinthecanadianrockiesonblackandwhitefilm";
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed(&format!(
+        "INSERT INTO tags (id, name, created_at, updated_at, deleted)
+         VALUES ('long', '{LONG}', 0, 0, FALSE);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('attached-long', 'long', 'tagged');"
+    ));
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(620.), px(800.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let untagged = window.find("photo-untagged");
+        assert!(untagged.visible());
+        assert_photo_tags(window, "untagged", &[]);
+        assert_photo_tags(window, "tagged", &["film", "travel", LONG]);
+        let card = window.find("photo-tagged").bounds();
+        assert!(card.top() > untagged.bounds().bottom());
+        let row = window.within("photo-tagged");
+        let filename = row.find("photo-filename").bounds();
+        assert!(row.find("photo-card-title").bounds().bottom() <= filename.top());
+        let tags = row.find_all("catalog-tag");
+        for tag in &tags {
+            let bounds = tag.bounds();
+            assert!(
+                bounds.left() > card.left() && bounds.right() < card.right(),
+                "{bounds:?} must fit within {card:?}"
+            );
+            assert!(bounds.top() > filename.bottom() && bounds.bottom() < card.bottom());
+        }
+        let long = tags[2].bounds();
+        assert!(long.top() > tags[1].bounds().bottom());
+        assert!(long.size.height > tags[0].bounds().size.height);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn keep_the_containing_control_usable(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    let opened_photo_id = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, _| {
+            window.find("photo-id").value().unwrap().to_owned()
+        })
+        .unwrap()
+    };
+
+    open_photo(handle, cx, "tagged").await;
+    let card_photo_id = opened_photo_id(cx);
+    assert_eq!(card_photo_id, "tagged");
+    click(handle, cx, "back-to-photos");
+
+    cx.update_window(handle, |_, window, cx| {
+        let card = window.find("photo-tagged").bounds();
+        let tags = window.within("photo-tagged").find_all("catalog-tag");
+        window.click_at("photo-tagged", tags[0].bounds().center() - card.origin, cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "photo-id").await;
+    assert_eq!(opened_photo_id(cx), card_photo_id);
+}
+
 #[gpui_kit::test]
 async fn browse_fixed_width_photo_cards_in_two_columns(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
@@ -626,7 +747,7 @@ fn recognize_uploaded_photos_and_their_tags() {
 
 fn assert_photo_tags(window: &mut Window, id: &str, expected: &[&str]) {
     let row = window.within(format!("photo-{id}"));
-    let tags = row.find_all("photo-tag");
+    let tags = row.find_all("catalog-tag");
     assert_eq!(
         tags.iter()
             .map(|tag| {

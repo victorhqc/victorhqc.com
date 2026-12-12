@@ -3,8 +3,8 @@ mod capture;
 
 use gpui_kit::{
     AppContext, AtlasKey, AtlasTile, Bounds, Context, DevicePixels, HeadlessAppContext,
-    HeadlessAtlas, IntoElement, NoopTextSystem, ParentElement, Pixels, PlatformAtlas, Render, Size,
-    Styled, TileId, Window,
+    HeadlessAtlas, Hsla, IntoElement, NoopTextSystem, ParentElement, Pixels, PlatformAtlas,
+    PlatformTextSystem, Render, Size, Styled, TileId, Window,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
@@ -44,11 +44,44 @@ pub(super) struct SceneRecorder {
 
 impl SceneRecorder {
     pub(super) fn app(&self) -> HeadlessAppContext {
-        let mut cx = self
-            .capture
-            .app(Arc::new(NoopTextSystem), self.atlas.clone());
+        self.app_with_text_system(NoopTextSystem)
+    }
+
+    pub(super) fn app_with_text_system(
+        &self,
+        text: impl PlatformTextSystem + 'static,
+    ) -> HeadlessAppContext {
+        let mut cx = self.capture.app(Arc::new(text), self.atlas.clone());
         cx.update(desktop::init);
         cx
+    }
+
+    pub(super) fn minimum_text_contrast(&self, window: &Window, bounds: Bounds<Pixels>) -> f32 {
+        let bounds = bounds.scale(window.scale_factor());
+        let quads = window.painted_quads();
+        let sprites = self.capture.sprites(window);
+        sprites
+            .monochrome
+            .iter()
+            .filter_map(|glyph| {
+                let center = glyph.bounds.center();
+                if !bounds.contains(&center) || !glyph.content_mask.bounds.contains(&center) {
+                    return None;
+                }
+                let background = quads
+                    .iter()
+                    .filter(|quad| {
+                        quad.bounds.contains(&center) && quad.content_mask.bounds.contains(&center)
+                    })
+                    .filter_map(|quad| quad.background.as_solid())
+                    .reduce(Hsla::blend)
+                    .expect("no background behind text");
+                let a = relative_luminance(background);
+                let b = relative_luminance(background.blend(glyph.color));
+                Some((a.max(b) + 0.05) / (a.min(b) + 0.05))
+            })
+            .reduce(f32::min)
+            .expect("no text painted inside label")
     }
 
     pub(super) fn reference_icons<const N: usize>(
@@ -101,6 +134,18 @@ impl SceneRecorder {
         );
         self.atlas.image_centers.lock().unwrap()[&image.tile.tile_id]
     }
+}
+
+fn relative_luminance(color: Hsla) -> f32 {
+    let rgb = gpui_kit::Rgba::from(color);
+    let [r, g, b] = [rgb.r, rgb.g, rgb.b].map(|v| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 #[derive(Default)]
