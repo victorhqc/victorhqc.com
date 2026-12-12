@@ -2693,6 +2693,7 @@ dependencies = [
  "dotenvy",
  "fuji",
  "gpui-kit",
+ "gpui-pre-apple",
  "image",
  "rust-i18n",
  "serde_json",

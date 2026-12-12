@@ -16,5 +16,6 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui-kit = { version = "0.11.0", default-features = false, features = ["test-support"] }
+gpui-apple = { package = "gpui-pre-apple", version = "0.3.14", features = ["font-kit"] }
 serde_json.workspace = true
 tempfile = "3"

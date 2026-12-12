@@ -44,7 +44,8 @@ mod tests {
         .map(|icon| {
             let image = renderer.render_single_frame(icon.svg(), 1.).unwrap();
             let pixels = image.as_bytes(0).unwrap().to_vec();
-            assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] > 0));
+            let (rgba, _) = pixels.as_chunks::<4>();
+            assert!(rgba.iter().any(|pixel| pixel[3] > 0));
             pixels
         });
         for (index, icon) in icons.iter().enumerate() {

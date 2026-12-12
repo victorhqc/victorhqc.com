@@ -9,10 +9,10 @@ use core_victorhqc_com::{
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window,
+    Subscription, Window, WindowAppearance,
     base::StyledExt,
     component::{
-        ActiveTheme, Disableable, IconName, Sizable, TitleBar,
+        ActiveTheme, Disableable, IconName, Sizable, Theme, TitleBar,
         button::{Button, ButtonVariants},
         h_flex,
         input::{Input, InputState},
@@ -27,6 +27,9 @@ use gpui_kit::{
     px,
 };
 use rust_i18n::t;
+
+#[cfg(test)]
+mod appearance_tests;
 
 gpui_kit::actions!(desktop, [CancelCreateCollection, ToggleSidebar]);
 
@@ -46,6 +49,25 @@ pub fn catalog_view(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<impl Render + use<>> {
+    build_catalog(db_url, locale, window, cx, Window::appearance)
+}
+
+fn build_catalog(
+    db_url: String,
+    locale: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    appearance: impl Fn(&Window) -> WindowAppearance + 'static,
+) -> Entity<CatalogView> {
+    let sync_appearance = move |window: &mut Window, cx: &mut App| {
+        let mode = appearance(window).into();
+        if cx.theme().mode != mode {
+            Theme::change(mode, Some(window), cx);
+        }
+    };
+    sync_appearance(window, cx);
+    window.observe_window_appearance(sync_appearance).detach();
+
     cx.new(|cx| {
         let focus = cx.focus_handle();
         focus.focus(window, cx);

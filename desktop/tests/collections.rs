@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+#[path = "support/appearance.rs"]
+mod appearance;
+
 use core_victorhqc_com::{
     db::migrate,
     models::collection::Collection,
@@ -193,6 +196,30 @@ fn assert_source_tag_pill(
         "{row}: no painted pill around {expected}"
     );
     tag.bounds()
+}
+
+#[gpui_kit::test]
+async fn change_appearance_during_a_draft_collection(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let before = catalog.snapshot();
+    let handle = catalog.open("en", cx).await;
+    cx.update_window(handle, |_, window, cx| window.click("add-collection", cx))
+        .unwrap();
+    fill_collection_draft(handle, cx).await;
+    let focus = cx
+        .update_window(handle, |_, window, cx| {
+            window.click("slug", cx);
+            window.focused(cx).unwrap()
+        })
+        .unwrap();
+
+    appearance::check_both_appearances(handle, cx, |window, _| {
+        assert!(focus.is_focused(window));
+        assert_eq!(window.find("title").value(), Some("Travel Photos"));
+        assert_eq!(window.find("slug").value(), Some("travel-photos"));
+        assert_eq!(window.find("source-tag").value(), Some("travel"));
+    });
+    assert_eq!(catalog.snapshot(), before);
 }
 
 #[gpui_kit::test]
