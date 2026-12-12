@@ -154,9 +154,13 @@ From the repository root, choose the catalog and S3 target together. Apply the
 catalog migrations before the first launch.
 
 ```sh
-./scripts/unix/run.desktop.sh       # api/development.db, development bucket
-./scripts/unix/run.desktop.sh prod  # api/api_victorhqc_com.db, production bucket
+./scripts/unix/run.desktop.sh                 # api/development.db, development bucket
+./scripts/unix/run.desktop.sh --release       # same target, optimized build
+./scripts/unix/run.desktop.sh prod --release  # api/api_victorhqc_com.db, production bucket
 ```
+
+Use `--release` with either `dev` (the default) or `prod` for faster image
+processing. Without it, the launcher runs a debug build.
 
 The launcher selects `victorhqc-dev` or `victorhqc-prod` for AWS access.
 Production mode edits the local production catalog; photo uploads go to the
@@ -192,7 +196,8 @@ SQLX_OFFLINE=true cargo test --locked -p desktop --test collections -- --include
 
 Select **Photos** in the sidebar to browse the local catalog. Use **Cmd+B** or
 the sidebar toggle next to the macOS window controls to hide or reopen the sidebar without leaving your view.
-Photos appear in a two-column grid that wraps to one column in a narrow window.
+The default window fits three photos per row with the sidebar open. The grid
+adjusts as you resize the window or toggle the sidebar.
 Each card shows a thumbnail from the configured S3 bucket and its catalog tags.
 Long filenames keep their beginning and end; hover over the filename for the full
 name. If the image cannot load, the card shows **No image** and you can still
