@@ -17,9 +17,18 @@ new_photo:
 no_photos:
   en: No photos in this catalog.
   es-MX: No hay fotos en este catálogo.
+preview_loading:
+  en: Loading…
+  es-MX: Cargando…
 thumbnail_unavailable:
   en: No image
   es-MX: Sin imagen
+reload:
+  en: Reload
+  es-MX: Recargar
+reload_photo:
+  en: "Reload %{title}"
+  es-MX: "Recargar %{title}"
 back_to_photos:
   en: Back to photos
   es-MX: Volver a las fotos

@@ -1,11 +1,11 @@
-use crate::{components::compact_tag, thumbnails::ThumbnailState};
+use crate::{components::compact_tag, thumbnails::Preview};
 use core_victorhqc_com::{
     models::{photo::Photo, tag::Tag},
     sqlx::SqliteConnection,
 };
 use gpui_kit::{
-    App, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, SharedString,
-    StatefulInteractiveElement, Styled,
+    App, ClickEvent, Div, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window,
     base::StyledExt,
     component::{ActiveTheme, button::Button, h_flex, label::Label, tooltip::Tooltip, v_flex},
     div,
@@ -43,29 +43,35 @@ impl PhotoCard {
             .collect())
     }
 
-    pub(super) fn button(
+    pub(super) fn render(
         &self,
-        image: ThumbnailState,
-        unavailable: SharedString,
+        preview: Preview,
         cx: &App,
-    ) -> Button {
-        Button::new(format!("photo-{}", self.photo.id))
+        open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Div {
+        let button = Button::new(format!("photo-{}", self.photo.id))
             .outline()
-            .w(Self::WIDTH)
-            .max_w_full()
-            .flex_shrink_0()
+            .w_full()
             .h_auto()
             .rounded_lg()
             .p_2()
             .accessibility_label(self.photo.title.clone())
+            .on_click(open)
             .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
                     .gap_2()
-                    .child(image.frame(ObjectFit::Cover, unavailable, cx).h(px(144.)))
+                    .child(preview.frame.h(px(144.)))
                     .child(self.render_metadata(cx)),
-            )
+            );
+        div()
+            .relative()
+            .w(Self::WIDTH)
+            .max_w_full()
+            .flex_shrink_0()
+            .child(button)
+            .children(preview.reload)
     }
 
     fn render_metadata(&self, cx: &App) -> impl IntoElement {

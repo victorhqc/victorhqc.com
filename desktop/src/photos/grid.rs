@@ -1,8 +1,8 @@
 use super::PhotoCard;
 use gpui_kit::{
-    App, IntoElement, ListAlignment, ListState, ParentElement, Pixels, Rems, Styled, Window,
+    App, Div, IntoElement, ListAlignment, ListState, ParentElement, Pixels, Rems, Styled, Window,
     base::ElementExt,
-    component::{button::Button, h_flex, v_flex},
+    component::{h_flex, v_flex},
     list, px, rems,
 };
 use std::{cell::Cell, rc::Rc, sync::Arc};
@@ -42,7 +42,7 @@ impl PhotoGrid {
     pub(super) fn render(
         &self,
         photos: Arc<[PhotoCard]>,
-        render_card: impl Fn(&PhotoCard, &mut Window, &mut App) -> Button + 'static,
+        render_card: impl Fn(&PhotoCard, &mut Window, &mut App) -> Div + 'static,
     ) -> impl IntoElement {
         let grid = self.clone();
         let columns = self.columns.clone();
