@@ -1,4 +1,5 @@
 mod card;
+mod grid;
 mod heading;
 mod variants;
 
@@ -26,8 +27,8 @@ use core_victorhqc_com::{
 use fuji::exif::ExifData;
 use gpui_kit::{
     App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
-    ListAlignment, ListState, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window,
+    ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
+    Window,
     base::TestSupportExt,
     component::{
         ActiveTheme, Disableable, Sizable,
@@ -39,14 +40,13 @@ use gpui_kit::{
         spinner::Spinner,
         v_flex,
     },
-    div, list,
+    div,
     prelude::FluentBuilder,
     px,
 };
+use grid::PhotoGrid;
 use rust_i18n::t;
 use std::{path::PathBuf, sync::Arc};
-
-const CARDS_PER_ROW: usize = 2;
 
 enum Page {
     Loading,
@@ -185,7 +185,7 @@ pub(crate) struct PhotosView {
     db_url: String,
     locale: &'static str,
     photos: Arc<[PhotoCard]>,
-    list_state: ListState,
+    grid: PhotoGrid,
     thumbnails: Option<Thumbnails>,
     page: Page,
 }
@@ -231,14 +231,14 @@ impl PhotosView {
             db_url,
             locale,
             photos: Arc::default(),
-            list_state: ListState::new(0, ListAlignment::Top, px(128.)),
+            grid: PhotoGrid::new(),
             thumbnails: Thumbnails::configured(),
             page: Page::Loading,
         }
     }
 
     fn set_photos(&mut self, photos: Vec<PhotoCard>) {
-        self.list_state.reset(photos.len().div_ceil(CARDS_PER_ROW));
+        self.grid.reset(photos.len());
         self.photos = photos.into();
     }
 
@@ -640,36 +640,21 @@ impl PhotosView {
                 if photos.is_empty() {
                     return content.child(Label::new(self.text("no_photos")));
                 }
-                content.child(
-                    list(self.list_state.clone(), move |index, window, cx| {
-                        let start = index * CARDS_PER_ROW;
-                        h_flex()
-                            .w_full()
-                            .flex_wrap()
-                            .items_start()
-                            .gap_3()
-                            .pb_3()
-                            .children(photos[start..].iter().take(CARDS_PER_ROW).map(|card| {
-                                let selected = card.photo.clone();
-                                let view = view.clone();
-                                let image = thumbnails
-                                    .as_ref()
-                                    .map_or(ThumbnailState::Unavailable, |storage| {
-                                        storage.image(&card.photo, window, cx)
-                                    });
-                                card.button(image, unavailable.clone(), cx).on_click(
-                                    move |_, window, cx| {
-                                        let _ = view.update(cx, |view, cx| {
-                                            view.inspect(selected.clone(), window, cx);
-                                        });
-                                    },
-                                )
-                            }))
-                            .into_any_element()
-                    })
-                    .flex_1()
-                    .min_h_0(),
-                )
+                content.child(self.grid.render(photos, move |card, window, cx| {
+                    let selected = card.photo.clone();
+                    let view = view.clone();
+                    let image = thumbnails
+                        .as_ref()
+                        .map_or(ThumbnailState::Unavailable, |storage| {
+                            storage.image(&card.photo, window, cx)
+                        });
+                    card.button(image, unavailable.clone(), cx)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.inspect(selected.clone(), window, cx);
+                            });
+                        })
+                }))
             })
     }
 
@@ -786,6 +771,7 @@ impl Render for PhotosView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("photos-content")
+            .test_support()
             .flex()
             .flex_col()
             .flex_1()

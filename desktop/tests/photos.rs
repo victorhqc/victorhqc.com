@@ -13,10 +13,11 @@ use core_victorhqc_com::{
 };
 use gpui_apple::AppleTextSystem;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, TestAppContext, Window,
+    AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, Pixels, ScrollDelta,
+    TestAppContext, Window,
     base::{Root, test_support::texts},
     component::{ActiveTheme, Theme, ThemeMode},
-    px, size,
+    point, px, size,
     test::{TestAppContextExt, TestWindowExt},
 };
 use image::{Rgb, RgbImage};
@@ -25,6 +26,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
+    ops::RangeBounds,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
@@ -100,6 +102,19 @@ impl Catalog {
                  ('attached-film', 'film', 'tagged'),
                  ('attached-travel', 'travel', 'tagged'),
                  ('attached-hidden', 'hidden', 'tagged');",
+        );
+    }
+
+    fn seed_photo_grid(&self) {
+        self.seed(
+            "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n < 13)
+             INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+                 SELECT n, 'Photo ' || n, n || '.jpg', 'JPEG', n, n FROM series;
+             INSERT INTO tags (id, name, created_at, updated_at, deleted) VALUES
+                 ('a', 'Canadian Rockies in winter', 0, 0, FALSE),
+                 ('b', 'Black and white photography', 0, 0, FALSE);
+             INSERT INTO photo_tags (id, tag_id, photo_id) VALUES
+                 ('10a', 'a', '10'), ('10b', 'b', '10'), ('4a', 'a', '4'), ('4b', 'b', '4');",
         );
     }
 
@@ -585,13 +600,35 @@ async fn keep_the_containing_control_usable(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn browse_fixed_width_photo_cards_in_two_columns(cx: &mut TestAppContext) {
+async fn default_window_fits_three_photo_columns_with_symmetric_margins(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_photo_grid();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, _| {
+        assert_sidebar_toggle(window, "Close sidebar");
+        let pane = window.find("photos-content").bounds();
+        let first = window.find("photo-13").bounds();
+        let third = window.find("photo-11").bounds();
+        let fourth = window.find("photo-10").bounds();
+        assert_eq!(first.top(), third.top());
+        assert!(fourth.top() > first.bottom());
+        assert_eq!(first.left(), pane.left());
+        assert_eq!(third.right(), pane.right());
+        assert_eq!(window.viewport_size().width - third.right(), px(20.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn fit_more_photos_into_a_wider_window(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
     catalog.seed_tagged_and_untagged_photos();
     catalog.seed_legacy_photo();
     let handle = open_photos(&catalog.db_url, cx).await;
-    let width = cx
-        .update_window(handle, |_, window, _| {
+    cx.simulate_window_resize(handle, size(px(820.), px(620.)));
+    let (width, boundary) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
             let first = window.find("photo-untagged").bounds();
             let second = window.find("photo-tagged").bounds();
             let third = window.find("photo-photo-1").bounds();
@@ -600,17 +637,192 @@ async fn browse_fixed_width_photo_cards_in_two_columns(cx: &mut TestAppContext) 
             assert_eq!(first.size.width, second.size.width);
             assert_eq!(first.left(), third.left());
             assert!(third.top() > first.bottom());
-            first.size.width
+            let gap = second.left() - first.right();
+            let chrome = px(820.) - window.find("photos-content").bounds().size.width;
+            (first.size.width, chrome + first.size.width * 3. + gap * 2.)
         })
         .unwrap();
 
-    cx.simulate_window_resize(handle, size(px(620.), px(620.)));
-    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
-        let first = window.find("photo-untagged").bounds();
-        let second = window.find("photo-tagged").bounds();
-        first.size.width == width && second.left() == first.left() && second.top() > first.bottom()
+    for (window_width, columns) in [
+        (boundary - px(1.), 2),
+        (boundary, 3),
+        (boundary + px(1.), 3),
+        (boundary - px(1.), 2),
+        (px(620.), 1),
+    ] {
+        cx.simulate_window_resize(handle, size(window_width, px(900.)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let pane = window.find("photos-content").bounds();
+            let cards = ["photo-untagged", "photo-tagged", "photo-photo-1"]
+                .map(|id| window.find(id).bounds());
+            for (index, card) in cards.iter().enumerate() {
+                assert_eq!(card.size.width, width);
+                assert!(card.right() <= pane.right());
+                assert_eq!(card.top() == cards[0].top(), index < columns, "{pane:?}");
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn reflow_when_the_sidebar_changes(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_photo_grid();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    let check = |window: &Window, columns: usize| {
+        assert_eq!(window.find("heading").value(), Some("Photos"));
+        let first = window.find("photo-13").bounds();
+        let last = window.find(format!("photo-{}", 14 - columns)).bounds();
+        let next = window.find(format!("photo-{}", 13 - columns)).bounds();
+        assert_eq!(last.top(), first.top());
+        assert!(last.right() <= window.find("photos-content").bounds().right());
+        assert!(next.top() > first.bottom());
+        assert_eq!(next.left(), first.left());
+    };
+    for collapsed in [false, true] {
+        for (width, height, columns) in [(620., 440., 1), (1500., 900., 4), (620., 440., 1)] {
+            cx.simulate_window_resize(handle, size(px(width), px(height)));
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                check(window, columns + usize::from(collapsed));
+            })
+            .unwrap();
+        }
+        click(handle, cx, "toggle-sidebar");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        check(window, 1);
+        window.press("cmd-b", cx);
+        check(window, 2);
+        window.press("cmd-b", cx);
+        check(window, 1);
     })
-    .await;
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn keep_every_photo_reachable_after_reflow(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_photo_grid();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(820.), px(620.)));
+    let scroll = |window: &mut Window, cx: &mut gpui_kit::App, dy| {
+        window.scroll("photos-content", ScrollDelta::Pixels(point(px(0.), dy)), cx);
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("photo-1").is_none());
+        for _ in 0..3 {
+            scroll(window, cx, px(-200.));
+        }
+        assert!(window.find("photo-9").visible());
+    })
+    .unwrap();
+
+    cx.simulate_window_resize(handle, size(px(1100.), px(620.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !window
+                .try_find("photo-13")
+                .is_some_and(|card| card.visible()),
+            "reflow jumped back to the start of the catalog"
+        );
+        assert!(window.find("photo-9").visible());
+        scroll(window, cx, px(1000.));
+
+        let mut titles = Vec::new();
+        for first in [13, 10, 7, 4] {
+            let row =
+                [first, first - 1, first - 2].map(|id| window.find(format!("photo-{id}")).bounds());
+            let next = window.find(format!("photo-{}", first - 3)).bounds();
+            titles.extend(photo_titles_in_row(window, row[0].top()..next.top()));
+            assert!(row.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+            assert!(
+                row.iter()
+                    .all(|card| card.top() == row[0].top() && card.bottom() < next.top())
+            );
+            assert_eq!(next.left(), row[0].left());
+            if first == 10 {
+                let tags = window.within("photo-10").find_all("catalog-tag");
+                assert!(tags[0].bounds().bottom() < tags[1].bounds().top());
+            }
+            scroll(window, cx, row[0].top() - next.top());
+        }
+        let last = window.find("photo-1");
+        assert!(last.visible());
+        titles.extend(photo_titles_in_row(window, last.bounds().top()..));
+        let expected = (1..=13)
+            .rev()
+            .map(|id| format!("Photo {id}"))
+            .collect::<Vec<_>>();
+        assert_eq!(titles, expected);
+    })
+    .unwrap();
+    open_photo(handle, cx, "1").await;
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find("photo-id").value(), Some("1"));
+    })
+    .unwrap();
+}
+
+fn photo_titles_in_row(window: &Window, row: impl RangeBounds<Pixels>) -> Vec<String> {
+    let title = "photo-card-title".into();
+    texts(window)
+        .into_iter()
+        .filter(|text| text.path().contains(&title) && row.contains(&text.bounds().top()))
+        .map(|text| text.text().to_owned())
+        .collect()
+}
+
+#[gpui_kit::test]
+async fn handle_small_result_sets_empty_catalog(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    resize_small_catalog(handle, cx, |window| {
+        let pane = window.find("photos-content").bounds();
+        let button = window.find("new-photo");
+        let message = texts(window)
+            .into_iter()
+            .find(|text| text.text() == "No photos in this catalog.")
+            .expect("empty catalog message");
+        assert!(button.visible());
+        assert!(message.visible());
+        for bounds in [button.bounds(), message.bounds()] {
+            assert!(
+                bounds.left() >= pane.left() && bounds.right() <= pane.right(),
+                "{bounds:?} outside {pane:?}"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+async fn handle_small_result_sets_partial_row(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    resize_small_catalog(handle, cx, |window| {
+        let pane = window.find("photos-content").bounds();
+        let card = window.find("photo-photo-1");
+        assert!(card.visible());
+        assert_eq!(card.bounds().left(), pane.left());
+        assert!(card.bounds().right() <= pane.right());
+    });
+    open_photo(handle, cx, "photo-1").await;
+}
+
+fn resize_small_catalog(handle: AnyWindowHandle, cx: &mut TestAppContext, check: impl Fn(&Window)) {
+    for width in [620., 1440., 620.] {
+        cx.simulate_window_resize(handle, size(px(width), px(440.)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            check(window);
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -924,7 +1136,7 @@ async fn open_photos(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
 async fn open_catalog(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
     cx.update(desktop::init);
     let handle = cx
-        .open_window(size(px(820.), px(620.)), |window, cx| {
+        .open_window(desktop::DEFAULT_WINDOW_SIZE, |window, cx| {
             let view = desktop::catalog_view(db_url.to_owned(), "en", window, cx);
             Root::new(view, window, cx)
         })

@@ -4,7 +4,7 @@ use core_victorhqc_com::{
     sqlx::SqliteConnection,
 };
 use gpui_kit::{
-    App, InteractiveElement, IntoElement, ObjectFit, ParentElement, SharedString,
+    App, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled,
     base::StyledExt,
     component::{ActiveTheme, button::Button, h_flex, label::Label, tooltip::Tooltip, v_flex},
@@ -20,6 +20,8 @@ pub(super) struct PhotoCard {
 }
 
 impl PhotoCard {
+    pub(super) const WIDTH: Pixels = px(272.);
+
     pub(super) async fn load(conn: &mut SqliteConnection) -> gpui_kit::Result<Vec<Self>> {
         let photos = Photo::find_all(conn, None).await?;
         let mut tags_by_photo: HashMap<String, Vec<String>> = HashMap::new();
@@ -49,7 +51,7 @@ impl PhotoCard {
     ) -> Button {
         Button::new(format!("photo-{}", self.photo.id))
             .outline()
-            .w(px(272.))
+            .w(Self::WIDTH)
             .max_w_full()
             .flex_shrink_0()
             .h_auto()

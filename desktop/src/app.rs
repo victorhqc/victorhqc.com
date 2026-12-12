@@ -1,12 +1,14 @@
 use gpui_kit::{
-    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, SharedString, Task, TitlebarOptions,
-    WindowBounds, WindowOptions, component as gpui_component, px, size,
+    App, AppContext, Bounds, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Task,
+    TitlebarOptions, WindowBounds, WindowOptions, component as gpui_component, px, size,
 };
 use rust_i18n::t;
 use std::{cell::Cell, future::Future, process::ExitCode, rc::Rc, sync::OnceLock};
 use tokio::runtime::{Builder, Runtime};
 
 gpui_kit::actions!(desktop, [Quit]);
+
+pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1032.), px(740.));
 
 pub fn run() -> ExitCode {
     let locale = sys_locale::get_locales()
@@ -52,7 +54,7 @@ pub fn run() -> ExitCode {
                 }),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(820.), px(620.)),
+                    DEFAULT_WINDOW_SIZE,
                     cx,
                 ))),
                 window_min_size: Some(size(px(620.), px(440.))),
