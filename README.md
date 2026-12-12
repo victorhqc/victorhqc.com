@@ -150,13 +150,18 @@ but it does not undo objects that S3 already accepted.
 
 ### Manage local collections on macOS
 
-Set `DATABASE_URL` to the same SQLite catalog that the CLI uses. The app also
-reads `.env` in the current directory when `DATABASE_URL` is not set. Apply the
-catalog migrations before you open it.
+From the repository root, choose the catalog and S3 target together. Apply the
+catalog migrations before the first launch.
 
 ```sh
-SQLX_OFFLINE=true cargo run --locked -p desktop
+./scripts/unix/run.desktop.sh       # api/development.db, development bucket
+./scripts/unix/run.desktop.sh prod  # api/api_victorhqc_com.db, production bucket
 ```
+
+The launcher selects `victorhqc-dev` or `victorhqc-prod` for AWS access.
+Production mode edits the local production catalog; photo uploads go to the
+live bucket. For a custom target, run `SQLX_OFFLINE=true cargo run --locked -p desktop`
+directly with your own environment or `.env`.
 
 1. Click **Add collection** at the end of the list.
 2. Enter a title and a URL slug. Search for an active source tag and select it.
