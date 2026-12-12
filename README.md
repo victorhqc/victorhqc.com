@@ -198,10 +198,13 @@ Select **Photos** in the sidebar to browse the local catalog. Use **Cmd+B** or
 the sidebar toggle next to the macOS window controls to hide or reopen the sidebar without leaving your view.
 The default window fits three photos per row with the sidebar open. The grid
 adjusts as you resize the window or toggle the sidebar.
-Each card shows a thumbnail from the configured S3 bucket and its catalog tags.
-Long filenames keep their beginning and end; hover over the filename for the full
-name. If the image cannot load, the card shows **No image** and you can still
-open the photo.
+Each card shows its catalog tags and a preview. Long filenames keep their
+beginning and end; hover over the filename for the full name.
+
+Cards and photo details share the same small image. While it downloads, you
+see a blurred preview if the catalog has one. If the download fails, choose
+**Reload** to try just that photo again. You can still open the photo and read
+its details offline.
 
 Select a photo to see its uncropped preview and the expected JPEG and WebP variants.
 Hover over the short ID to see the full UUID. **Not recorded** means the catalog

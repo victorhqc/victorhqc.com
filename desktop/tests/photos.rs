@@ -241,7 +241,7 @@ fn open_in_the_current_appearance(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn navigate_between_collections_and_photos(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
-    let handle = open_catalog(&catalog.db_url, cx).await;
+    let handle = open_catalog(&catalog.db_url, "en", cx).await;
     cx.update_window(handle, |_, window, cx| {
         assert_eq!(window.find("heading").value(), Some("Photo Collections"));
         assert!(window.try_find("collection-street").is_some());
@@ -434,6 +434,9 @@ fn toggle_the_sidebar_without_leaving_the_current_view_renders_the_supplied_icon
 }
 
 fn open_recorded_photos(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindowHandle {
+    if env::var_os("AWS_BUCKET_NAME").is_some() {
+        cx.allow_parking();
+    }
     let handle = cx
         .open_window(size(px(820.), px(620.)), |window, cx| {
             let view = desktop::catalog_view(db_url.to_owned(), "en", window, cx);
@@ -929,15 +932,7 @@ fn recognize_uploaded_photos_and_their_tags() {
         });
         cx.update_window(handle, |_, window, _| {
             for (card, object_key) in fixtures {
-                let bounds = window.within(card).find("thumbnail").bounds();
-                let jpeg = thumbnail_fixture(object_key).unwrap();
-                let decoded = image::load_from_memory(&jpeg).unwrap().into_rgba8();
-                let expected = *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2);
-                assert_eq!(
-                    recorder.painted_image_source_color(window, bounds),
-                    expected,
-                    "{card} must paint the pixels from {object_key}"
-                );
+                assert_sm_pixels(&recorder, window, card, object_key);
             }
         })
         .unwrap();
@@ -983,6 +978,440 @@ fn thumbnail_fixture(key: &str) -> Option<Vec<u8>> {
         .encode_image(&RgbImage::from_pixel(12, 8, Rgb(color)))
         .unwrap();
     Some(jpeg)
+}
+
+fn assert_sm_pixels(
+    recorder: &SceneRecorder,
+    window: &mut Window,
+    parent: &'static str,
+    object_key: &str,
+) {
+    let scope = window.within(parent);
+    assert!(scope.try_find("local-preview").is_none());
+    let image = scope.find("thumbnail");
+    assert!(image.visible());
+    let jpeg = thumbnail_fixture(object_key).unwrap();
+    let decoded = image::load_from_memory(&jpeg).unwrap().into_rgba8();
+    assert_eq!(
+        recorder.painted_image_source_color(window, image.bounds()),
+        *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2),
+        "{parent} must paint the pixels from {object_key}"
+    );
+}
+
+fn run_with_slow_preview(test: &str) {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE photos SET blurhash = '000010' WHERE id = 'tagged'");
+    let requests = run_with_storage(&catalog, test, "slow", |key| {
+        if key == "tagged_Sm" {
+            thread::sleep(Duration::from_millis(5500));
+        }
+        thumbnail_fixture(key)
+    });
+    assert_sm_requests(requests);
+}
+
+fn assert_sm_requests(requests: Vec<StorageRequest>) {
+    let mut keys: Vec<_> = requests.into_iter().map(|r| r.key).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["tagged_Sm", "untagged_Sm"]);
+}
+
+fn assert_local_preview(recorder: &SceneRecorder, window: &mut Window, parent: &'static str) {
+    let bounds = window.within(parent).find("local-preview").bounds();
+    assert_eq!(
+        recorder.painted_image_source_color(window, bounds),
+        image::Rgba([1, 1, 83, 255])
+    );
+}
+
+#[test]
+fn wait_for_a_slow_preview_in_the_grid() {
+    let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        return run_with_slow_preview("wait_for_a_slow_preview_in_the_grid");
+    };
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let handle = open_recorded_photos(&db_url, &mut cx);
+    cx.update_window(handle, |_, window, _| {
+        assert_local_preview(&recorder, window, "photo-tagged")
+    })
+    .unwrap();
+    wait_for_recorded(&mut cx, handle, "slow SM on the card", |window| {
+        assert!(
+            window.try_find("reload-tagged").is_none(),
+            "gave up on the slow SM"
+        );
+        window
+            .within("photo-tagged")
+            .try_find("thumbnail")
+            .is_some()
+    });
+    cx.update_window(handle, |_, window, _| {
+        assert_sm_pixels(&recorder, window, "photo-tagged", "tagged_Sm")
+    })
+    .unwrap();
+}
+
+#[test]
+fn wait_for_a_slow_preview() {
+    let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        return run_with_slow_preview("wait_for_a_slow_preview");
+    };
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let handle = open_recorded_photos(&db_url, &mut cx);
+    cx.update_window(handle, |_, window, _| {
+        assert_local_preview(&recorder, window, "photo-tagged")
+    })
+    .unwrap();
+    click(handle, &mut cx, "photo-tagged");
+    wait_for_recorded(&mut cx, handle, "local measurements", |window| {
+        window.try_find("photo-title").is_some()
+            && window
+                .within("variant-Sm-Jpeg")
+                .try_find("variant-missing")
+                .is_some()
+    });
+    cx.update_window(handle, |_, window, _| {
+        assert_local_preview(&recorder, window, "detail-preview")
+    })
+    .unwrap();
+    wait_for_recorded(&mut cx, handle, "slow SM image", |window| {
+        window.try_find("thumbnail").is_some()
+    });
+    cx.update_window(handle, |_, window, _| {
+        assert_sm_pixels(&recorder, window, "detail-preview", "tagged_Sm")
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn handle_missing_preview_data(cx: &mut TestAppContext) {
+    const TEST: &str = "handle_missing_preview_data";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let handle = open_photos(&db_url, cx).await;
+        cx.update_window(handle, |_, window, _| {
+            for card in ["photo-tagged", "photo-untagged"] {
+                let row = window.within(card);
+                assert!(row.try_find("local-preview").is_none());
+                assert!(
+                    row.try_find("preview-placeholder")
+                        .is_some_and(|p| p.visible())
+                );
+            }
+        })
+        .unwrap();
+        fs::write("release-previews", []).unwrap();
+        for photo in ["tagged", "untagged"] {
+            wait_for_photo_image(handle, cx, photo, "thumbnail").await;
+        }
+        return;
+    }
+
+    run_with_pending_previews(TEST, "grid");
+}
+
+fn run_with_pending_previews(test: &str, step: &'static str) {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE photos SET blurhash = 'invalid' WHERE id = 'tagged'");
+    let home = catalog.dir.path().to_owned();
+    let requests = run_with_storage(&catalog, test, step, move |key| {
+        if step != "grid" && key.strip_suffix("_Sm") != Some(step) {
+            return thumbnail_fixture(key);
+        }
+        fs::write(home.join("preview-requested"), []).unwrap();
+        let release = home.join("release-previews");
+        for _ in 0..500 {
+            if release.exists() {
+                return thumbnail_fixture(key);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("preview request was never released");
+    });
+    assert_sm_requests(requests);
+}
+
+#[test]
+fn handle_missing_preview_data_in_detail() {
+    const TEST: &str = "handle_missing_preview_data_in_detail";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let photo = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
+        let recorder = SceneRecorder::default();
+        let mut cx = recorder.app();
+        let handle = open_recorded_photos(&db_url, &mut cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.click(format!("photo-{photo}"), cx);
+        })
+        .unwrap();
+        wait_for_recorded(&mut cx, handle, "photo detail with SM pending", |window| {
+            window.try_find("photo-title").is_some() && Path::new("preview-requested").exists()
+        });
+        cx.update_window(handle, |_, window, _| {
+            let preview = window.within("detail-preview");
+            assert!(preview.try_find("local-preview").is_none());
+            assert!(preview.try_find("thumbnail").is_none());
+            assert!(
+                preview
+                    .try_find("preview-placeholder")
+                    .is_some_and(|p| p.visible()),
+                "expected a visible placeholder for {photo} while SM is pending"
+            );
+        })
+        .unwrap();
+        fs::write("release-previews", []).unwrap();
+        wait_for_recorded(&mut cx, handle, "SM image in detail", |window| {
+            window
+                .within("detail-preview")
+                .try_find("thumbnail")
+                .is_some()
+        });
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find("preview-placeholder").is_none());
+            assert_sm_pixels(&recorder, window, "detail-preview", &format!("{photo}_Sm"));
+        })
+        .unwrap();
+        return;
+    }
+
+    for photo in ["tagged", "untagged"] {
+        run_with_pending_previews(TEST, photo);
+    }
+}
+
+#[test]
+fn retry_one_failed_image_renders_the_supplied_icon() {
+    const TEST: &str = "retry_one_failed_image_renders_the_supplied_icon";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let recorder = SceneRecorder::default();
+        let mut cx = recorder.app();
+        let [rotate] = recorder.reference_icons(
+            &mut cx,
+            [("rotate-cw", include_bytes!("../assets/icons/rotate-cw.svg"))],
+        );
+        let handle = open_recorded_photos(&db_url, &mut cx);
+        let check = |window: &Window| {
+            let button = window.find("reload-photo-1");
+            assert_eq!(recorder.painted_tile(window, button.bounds()), rotate);
+            assert_eq!(button.label(), Some("Reload An older photo"));
+        };
+        wait_for_recorded(&mut cx, handle, "card Reload", |window| {
+            window.try_find("reload-photo-1").is_some()
+        });
+        cx.update_window(handle, |_, window, _| check(window))
+            .unwrap();
+        click(handle, &mut cx, "photo-photo-1");
+        wait_for_recorded(&mut cx, handle, "photo detail", |window| {
+            window.try_find("photo-title").is_some()
+        });
+        cx.update_window(handle, |_, window, _| check(window))
+            .unwrap();
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    run_with_storage(&catalog, TEST, "missing", |_| None);
+}
+
+#[gpui_kit::test]
+async fn retry_one_failed_image(cx: &mut TestAppContext) {
+    const TEST: &str = "retry_one_failed_image";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let keyboard = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap() == "keyboard";
+        let (locale, label) = if keyboard {
+            ("es-MX", "Recargar")
+        } else {
+            ("en", "Reload")
+        };
+        let handle = open_photos_in(&db_url, locale, cx).await;
+        let reload =
+            |window: &mut Window, cx: &mut gpui_kit::App, id: &'static str, title: &str| {
+                let button = window.find(id);
+                assert!(button.visible());
+                assert_eq!(button.label().unwrap(), format!("{label} {title}"));
+                if keyboard {
+                    for _ in 0..16 {
+                        window.press("tab", cx);
+                        if window.find(id).focused() == Some(true) {
+                            window.press("enter", cx);
+                            return;
+                        }
+                    }
+                    panic!("Tab did not reach {id}");
+                }
+                window.click(id, cx);
+            };
+        wait_for_photo_image(handle, cx, "untagged", "thumbnail-unavailable").await;
+        cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+            window.try_find("reload-tagged").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            assert_photo_tags(window, "tagged", &["film", "travel"]);
+            assert!(
+                window
+                    .within("photo-tagged")
+                    .find("local-preview")
+                    .visible()
+            );
+            reload(window, cx, "reload-tagged", "Tagged photo");
+            assert!(window.try_find("back-to-photos").is_none());
+            assert!(
+                window
+                    .within("photo-tagged")
+                    .find("local-preview")
+                    .visible()
+            );
+        })
+        .unwrap();
+        wait_for_photo_image(handle, cx, "tagged", "thumbnail").await;
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find("reload-tagged").is_none());
+            assert!(window.try_find("local-preview").is_none());
+            assert!(window.find("reload-untagged").visible());
+        })
+        .unwrap();
+        open_photo(handle, cx, "untagged").await;
+        cx.update_window(handle, |_, window, cx| {
+            assert!(
+                window
+                    .within("detail-preview")
+                    .find("thumbnail-unavailable")
+                    .visible()
+            );
+            assert_eq!(window.find("photo-title").value(), Some("Untagged photo"));
+            reload(window, cx, "reload-untagged", "Untagged photo");
+        })
+        .unwrap();
+        wait_for(handle, cx, "thumbnail").await;
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.within("detail-preview").find("thumbnail").visible());
+            assert!(window.try_find("reload-untagged").is_none());
+        })
+        .unwrap();
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE photos SET blurhash = '000010' WHERE id = 'tagged'");
+    for step in ["mouse", "keyboard"] {
+        let mut seen = std::collections::HashSet::new();
+        let requests = run_with_storage(&catalog, TEST, step, move |key| {
+            if seen.insert(key.to_owned()) {
+                return (key == "untagged_Sm").then(|| b"not a JPEG".to_vec());
+            }
+            thumbnail_fixture(key)
+        });
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[2].key, "tagged_Sm");
+        assert_eq!(requests[3].key, "untagged_Sm");
+    }
+}
+
+#[gpui_kit::test]
+#[ignore = "waits for the real preview download deadline"]
+async fn retry_one_failed_image_after_timeout(cx: &mut TestAppContext) {
+    const TEST: &str = "retry_one_failed_image_after_timeout";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let handle = open_photos(&db_url, cx).await;
+        open_photo(handle, cx, "photo-1").await;
+        let started = std::time::Instant::now();
+        cx.wait_for(handle, Duration::from_secs(40), |window, _| {
+            assert!(
+                started.elapsed() < Duration::from_secs(40),
+                "download never timed out"
+            );
+            window.try_find("reload-photo-1").is_some()
+        })
+        .await;
+        assert!(
+            started.elapsed() > Duration::from_secs(5),
+            "gave up on a slow response"
+        );
+        cx.update_window(handle, |_, window, cx| {
+            assert!(
+                window
+                    .within("detail-preview")
+                    .find("local-preview")
+                    .visible()
+            );
+            assert_eq!(window.find("photo-title").value(), Some("An older photo"));
+            window.click("reload-photo-1", cx);
+        })
+        .unwrap();
+        wait_for(handle, cx, "thumbnail").await;
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    catalog.seed("UPDATE photos SET blurhash = '000010'");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (_stalled, _) = listener.accept().unwrap();
+        let (retry, _) = listener.accept().unwrap();
+        serve_storage_request(retry, |_| thumbnail_fixture("tagged_Sm"))
+    });
+    catalog.run_isolated(TEST, "timeout", Some(&endpoint));
+    assert_eq!(server.join().unwrap().key, "photo-1_Sm");
+}
+
+#[gpui_kit::test]
+async fn avoid_unnecessary_downloads(cx: &mut TestAppContext) {
+    const TEST: &str = "avoid_unnecessary_downloads";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let handle = open_photos(&db_url, cx).await;
+        wait_for_photo_image(handle, cx, "100", "thumbnail").await;
+        open_photo(handle, cx, "100").await;
+        cx.update_window(handle, |_, window, cx| {
+            assert!(window.within("detail-preview").find("thumbnail").visible());
+            window.click("back-to-photos", cx);
+            assert!(window.within("photo-100").find("thumbnail").visible());
+            assert!(window.try_find("photo-82").is_none());
+            fs::write("scrolling", []).unwrap();
+            for _ in 0..10 {
+                window.scroll(
+                    "photos-content",
+                    ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                    cx,
+                );
+                if window
+                    .try_find("photo-82")
+                    .is_some_and(|card| card.visible())
+                {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+        wait_for_photo_image(handle, cx, "82", "thumbnail").await;
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed(
+        "WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n < 100)
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+             SELECT n, 'Photo ' || n, n || '.jpg', 'JPEG', n, n FROM series",
+    );
+    let scrolling = catalog.dir.path().join("scrolling");
+    let requests = run_with_storage(&catalog, TEST, "grid", move |key| {
+        let id: usize = key.strip_suffix("_Sm").unwrap().parse().unwrap();
+        assert!(
+            id > 70 && (id > 85 || scrolling.exists()),
+            "early request for {key}"
+        );
+        thumbnail_fixture("tagged_Sm")
+    });
+    for key in ["100_Sm", "82_Sm"] {
+        assert_eq!(requests.iter().filter(|r| r.key == key).count(), 1);
+    }
 }
 
 #[gpui_kit::test]
@@ -1124,7 +1553,18 @@ fn assert_back_to_photos(
 }
 
 async fn open_photos(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
-    let handle = open_catalog(db_url, cx).await;
+    open_photos_in(db_url, "en", cx).await
+}
+
+async fn open_photos_in(
+    db_url: &str,
+    locale: &'static str,
+    cx: &mut TestAppContext,
+) -> AnyWindowHandle {
+    if env::var_os("AWS_BUCKET_NAME").is_some() {
+        cx.executor().allow_parking();
+    }
+    let handle = open_catalog(db_url, locale, cx).await;
     cx.update_window(handle, |_, window, cx| {
         click_destination(window, "Photos", cx)
     })
@@ -1133,11 +1573,15 @@ async fn open_photos(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
     handle
 }
 
-async fn open_catalog(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
+async fn open_catalog(
+    db_url: &str,
+    locale: &'static str,
+    cx: &mut TestAppContext,
+) -> AnyWindowHandle {
     cx.update(desktop::init);
     let handle = cx
         .open_window(desktop::DEFAULT_WINDOW_SIZE, |window, cx| {
-            let view = desktop::catalog_view(db_url.to_owned(), "en", window, cx);
+            let view = desktop::catalog_view(db_url.to_owned(), locale, window, cx);
             Root::new(view, window, cx)
         })
         .into();
@@ -1590,7 +2034,7 @@ fn run_with_storage(
     catalog: &Catalog,
     test: &str,
     step: &str,
-    get: fn(&str) -> Option<Vec<u8>>,
+    mut get: impl FnMut(&str) -> Option<Vec<u8>> + Send + 'static,
 ) -> Vec<StorageRequest> {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = format!("http://{}", socket.local_addr().unwrap());
@@ -1600,7 +2044,7 @@ fn run_with_storage(
         let mut received = Vec::new();
         loop {
             match socket.accept() {
-                Ok((stream, _)) => received.push(serve_storage_request(stream, get)),
+                Ok((stream, _)) => received.push(serve_storage_request(stream, &mut get)),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if wait.recv_timeout(Duration::from_millis(5))
                         != Err(mpsc::RecvTimeoutError::Timeout)
@@ -1623,7 +2067,10 @@ struct StorageRequest {
     body: Vec<u8>,
 }
 
-fn serve_storage_request(stream: TcpStream, get: fn(&str) -> Option<Vec<u8>>) -> StorageRequest {
+fn serve_storage_request(
+    stream: TcpStream,
+    get: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> StorageRequest {
     // macOS inherits nonblocking mode from the listener.
     stream.set_nonblocking(false).unwrap();
     stream

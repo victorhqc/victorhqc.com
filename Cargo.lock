@@ -2689,6 +2689,7 @@ dependencies = [
 name = "desktop"
 version = "1.4.1"
 dependencies = [
+ "blurhash",
  "core-victorhqc-com",
  "dotenvy",
  "fuji",

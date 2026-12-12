@@ -93,18 +93,22 @@ pub(crate) fn run_in_background<T: Send + 'static>(
 }
 
 fn run_io<T: Send + 'static>(operation: impl Future<Output = T> + Send + 'static) -> T {
+    let runtime = io_runtime();
+    runtime
+        .block_on(runtime.spawn(operation))
+        .expect("desktop I/O task failed")
+}
+
+pub(crate) fn io_runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
-    let runtime = RUNTIME.get_or_init(|| {
+    RUNTIME.get_or_init(|| {
         // Debug builds of the S3 endpoint resolver outgrow macOS dispatch worker stacks.
         Builder::new_multi_thread()
             .thread_stack_size(2 * 1024 * 1024)
             .enable_all()
             .build()
             .expect("initialize desktop I/O runtime")
-    });
-    runtime
-        .block_on(runtime.spawn(operation))
-        .expect("desktop I/O task failed")
+    })
 }
 
 #[cfg(test)]

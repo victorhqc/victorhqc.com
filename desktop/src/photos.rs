@@ -3,11 +3,7 @@ mod grid;
 mod heading;
 mod variants;
 
-use crate::{
-    app::run_in_background,
-    components::DesktopIcon,
-    thumbnails::{ThumbnailState, Thumbnails},
-};
+use crate::{app::run_in_background, components::DesktopIcon, thumbnails::Thumbnails};
 use card::PhotoCard;
 use core_victorhqc_com::{
     aws::S3,
@@ -26,7 +22,7 @@ use core_victorhqc_com::{
 };
 use fuji::exif::ExifData;
 use gpui_kit::{
-    App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement,
+    App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
     Window,
     base::TestSupportExt,
@@ -46,7 +42,7 @@ use gpui_kit::{
 };
 use grid::PhotoGrid;
 use rust_i18n::t;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, rc::Rc, sync::Arc};
 
 enum Page {
     Loading,
@@ -186,7 +182,7 @@ pub(crate) struct PhotosView {
     locale: &'static str,
     photos: Arc<[PhotoCard]>,
     grid: PhotoGrid,
-    thumbnails: Option<Thumbnails>,
+    thumbnails: Rc<Thumbnails>,
     page: Page,
 }
 
@@ -232,7 +228,7 @@ impl PhotosView {
             locale,
             photos: Arc::default(),
             grid: PhotoGrid::new(),
-            thumbnails: Thumbnails::configured(),
+            thumbnails: Rc::new(Thumbnails::configured(locale)),
             page: Page::Loading,
         }
     }
@@ -445,10 +441,8 @@ impl PhotosView {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.page = Page::Detail(match result {
                     Ok((photos, photo, variants)) => {
-                        if let Some(thumbnails) = &view.thumbnails
-                            && view.photos.iter().any(|card| card.photo.id == photo.id)
-                        {
-                            thumbnails.invalidate(&photo, window, cx);
+                        if view.photos.iter().any(|card| card.photo.id == photo.id) {
+                            view.thumbnails.invalidate(&photo, window, cx);
                         }
                         view.set_photos(photos);
                         Ok(PhotoDetail { photo, variants })
@@ -619,7 +613,6 @@ impl PhotosView {
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let photos = self.photos.clone();
         let thumbnails = self.thumbnails.clone();
-        let unavailable = self.text("thumbnail_unavailable");
         let view = cx.weak_entity();
         v_flex()
             .flex_1()
@@ -643,17 +636,12 @@ impl PhotosView {
                 content.child(self.grid.render(photos, move |card, window, cx| {
                     let selected = card.photo.clone();
                     let view = view.clone();
-                    let image = thumbnails
-                        .as_ref()
-                        .map_or(ThumbnailState::Unavailable, |storage| {
-                            storage.image(&card.photo, window, cx)
+                    let preview = thumbnails.preview(&card.photo, ObjectFit::Cover, window, cx);
+                    card.render(preview, cx, move |_, window, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            view.inspect(selected.clone(), window, cx);
                         });
-                    card.button(image, unavailable.clone(), cx)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                view.inspect(selected.clone(), window, cx);
-                            });
-                        })
+                    })
                 }))
             })
     }
@@ -672,15 +660,7 @@ impl PhotosView {
         let replacement = detail.photo.clone();
         let preview = self
             .thumbnails
-            .as_ref()
-            .map_or(ThumbnailState::Unavailable, |storage| {
-                storage.image(&detail.photo, window, cx)
-            });
-        let height = if matches!(preview, ThumbnailState::Unavailable) {
-            px(36.)
-        } else {
-            px(240.)
-        };
+            .preview(&detail.photo, ObjectFit::Contain, window, cx);
         page.child(
             h_flex().child(
                 Button::new("replace-photo")
@@ -693,13 +673,11 @@ impl PhotosView {
         )
         .child(
             preview
-                .frame(
-                    gpui_kit::ObjectFit::Contain,
-                    self.text("thumbnail_unavailable"),
-                    cx,
-                )
+                .frame
                 .id("detail-preview")
-                .h(height),
+                .relative()
+                .h(px(240.))
+                .children(preview.reload),
         )
         .child(self.render_measurements(detail, cx))
     }

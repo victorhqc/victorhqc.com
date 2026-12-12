@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [target.'cfg(target_os = "macos")'.dependencies]
+blurhash = "0.2.3"
 core-victorhqc-com.workspace = true
 dotenvy.workspace = true
 fuji.workspace = true

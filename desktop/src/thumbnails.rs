@@ -1,40 +1,90 @@
-use crate::app::run_in_background;
+use crate::{app::io_runtime, components::DesktopIcon};
 use core_victorhqc_com::{
     aws::{
         S3,
         image_size::{ImageSize, ImageType},
     },
-    models::photo::Photo,
+    models::photo::{Orientation, Photo},
 };
 use gpui_kit::{
-    App, Asset, Div, InteractiveElement, ObjectFit, ParentElement, RenderImage, SharedString,
-    Styled, StyledImage, Window,
+    App, Asset, Div, InteractiveElement, ObjectFit, ParentElement, RenderImage, Styled,
+    StyledImage, Window,
     base::TestSupportExt,
-    component::{ActiveTheme, h_flex, label::Label},
-    img,
+    component::{ActiveTheme, Sizable, button::Button, h_flex, label::Label},
+    div, img,
 };
-use image::{Frame, ImageFormat};
+use image::{Frame, ImageFormat, RgbaImage};
+use rust_i18n::t;
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     hash::{Hash, Hasher},
     sync::Arc,
     time::Duration,
 };
 use tokio::{sync::OnceCell, time::timeout};
 
-#[derive(Clone)]
 pub(crate) struct Thumbnails {
-    bucket: Arc<str>,
-    client: Arc<OnceCell<S3>>,
+    storage: Option<Arc<Storage>>,
+    local: RefCell<HashMap<String, Option<Arc<RenderImage>>>>,
+    locale: &'static str,
 }
 
-pub(crate) enum ThumbnailState {
-    Loading,
-    Unavailable,
-    Ready(Arc<RenderImage>),
+struct Storage {
+    bucket: String,
+    client: OnceCell<S3>,
 }
 
-impl ThumbnailState {
-    pub(crate) fn frame(self, fit: ObjectFit, unavailable: SharedString, cx: &App) -> Div {
+pub(crate) struct Preview {
+    pub frame: Div,
+    pub reload: Option<Div>,
+}
+
+fn reload_button(request: ThumbnailRequest, locale: &'static str) -> Div {
+    let name = t!("reload_photo", locale = locale, title = request.photo.title).into_owned();
+    div()
+        .absolute()
+        .top_4()
+        .right_4()
+        .block_mouse_except_scroll()
+        .child(
+            Button::new(format!("reload-{}", request.photo.id))
+                .small()
+                .icon(DesktopIcon::RotateCw)
+                .label(t!("reload", locale = locale).into_owned())
+                .accessibility_label(name)
+                .on_click(move |_, window, cx| {
+                    cx.remove_asset::<Thumbnail>(&request);
+                    window.refresh();
+                }),
+        )
+}
+
+impl Thumbnails {
+    pub(crate) fn configured(locale: &'static str) -> Self {
+        let storage = std::env::var("AWS_BUCKET_NAME")
+            .ok()
+            .filter(|bucket| !bucket.trim().is_empty())
+            .map(|bucket| {
+                Arc::new(Storage {
+                    bucket,
+                    client: OnceCell::new(),
+                })
+            });
+        Self {
+            storage,
+            local: RefCell::default(),
+            locale,
+        }
+    }
+
+    pub(crate) fn preview(
+        &self,
+        photo: &Photo,
+        fit: ObjectFit,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Preview {
         let frame = h_flex()
             .w_full()
             .flex_shrink_0()
@@ -42,63 +92,85 @@ impl ThumbnailState {
             .rounded_md()
             .overflow_hidden()
             .bg(cx.theme().muted);
-        match self {
-            Self::Loading => frame,
-            Self::Unavailable => frame.child(
-                Label::new(unavailable)
-                    .id("thumbnail-unavailable")
+        let picture = |image: Arc<RenderImage>, id: &'static str| {
+            img(image)
+                .size_full()
+                .object_fit(fit)
+                .rounded_md()
+                .id(id)
+                .test_support()
+        };
+        let (loading, reload) = if let Some(request) = self.request(photo) {
+            match window.use_asset::<Thumbnail>(&request, cx) {
+                Some(Some(image)) => {
+                    self.drop_local(photo, window);
+                    return Preview {
+                        frame: frame.child(picture(image, "thumbnail")),
+                        reload: None,
+                    };
+                }
+                Some(None) => (false, Some(reload_button(request, self.locale))),
+                None => (true, None),
+            }
+        } else {
+            (false, None)
+        };
+        let frame = if let Some(image) = self.local_preview(photo) {
+            frame.child(picture(image, "local-preview"))
+        } else {
+            let (id, key) = if loading {
+                ("preview-placeholder", "preview_loading")
+            } else {
+                ("thumbnail-unavailable", "thumbnail_unavailable")
+            };
+            frame.child(
+                Label::new(t!(key, locale = self.locale).into_owned())
+                    .id(id)
                     .text_xs()
                     .text_color(cx.theme().muted_foreground),
-            ),
-            Self::Ready(image) => frame.child(
-                img(image)
-                    .size_full()
-                    .object_fit(fit)
-                    .rounded_md()
-                    .id("thumbnail")
-                    .test_support(),
-            ),
-        }
-    }
-}
-
-impl Thumbnails {
-    pub(crate) fn configured() -> Option<Self> {
-        let bucket = std::env::var("AWS_BUCKET_NAME").ok()?;
-        (!bucket.trim().is_empty()).then(|| Self {
-            bucket: bucket.into(),
-            client: Arc::default(),
-        })
+            )
+        };
+        Preview { frame, reload }
     }
 
-    pub(crate) fn image(&self, photo: &Photo, window: &mut Window, cx: &mut App) -> ThumbnailState {
-        match window.use_asset::<Thumbnail>(&self.request(photo), cx) {
-            None => ThumbnailState::Loading,
-            Some(None) => ThumbnailState::Unavailable,
-            Some(Some(image)) => ThumbnailState::Ready(image),
+    fn local_preview(&self, photo: &Photo) -> Option<Arc<RenderImage>> {
+        let hash = photo.blurhash.as_deref()?;
+        self.local
+            .borrow_mut()
+            .entry(photo.id.clone())
+            .or_insert_with(|| decode_preview(hash, photo.orientation))
+            .clone()
+    }
+
+    fn drop_local(&self, photo: &Photo, window: &mut Window) {
+        if let Some(Some(image)) = self.local.borrow_mut().remove(&photo.id) {
+            let _ = window.drop_image(image);
         }
     }
 
     pub(crate) fn invalidate(&self, photo: &Photo, window: &mut Window, cx: &mut App) {
-        let request = self.request(photo);
+        self.drop_local(photo, window);
+        let Some(request) = self.request(photo) else {
+            return;
+        };
         if let Some(Some(image)) = window.get_asset::<Thumbnail>(&request, cx) {
             let _ = window.drop_image(image);
         }
         cx.remove_asset::<Thumbnail>(&request);
     }
 
-    fn request(&self, photo: &Photo) -> ThumbnailRequest {
-        ThumbnailRequest {
+    fn request(&self, photo: &Photo) -> Option<ThumbnailRequest> {
+        Some(ThumbnailRequest {
+            storage: self.storage.clone()?,
             photo: photo.clone(),
-            storage: self.clone(),
-        }
+        })
     }
 }
 
 #[derive(Clone)]
 struct ThumbnailRequest {
     photo: Photo,
-    storage: Thumbnails,
+    storage: Arc<Storage>,
 }
 
 impl Hash for ThumbnailRequest {
@@ -116,10 +188,10 @@ impl Asset for Thumbnail {
 
     fn load(
         source: ThumbnailRequest,
-        cx: &mut App,
+        _: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
-        run_in_background(cx, async move {
-            let bytes = timeout(Duration::from_secs(5), async {
+        let task = io_runtime().spawn(async move {
+            let bytes = timeout(Duration::from_secs(30), async {
                 let storage = &source.storage;
                 let client = storage
                     .client
@@ -135,11 +207,24 @@ impl Asset for Thumbnail {
             .ok()??;
 
             let image = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).ok()?;
-            let mut bgra = image.thumbnail(512, 512).into_rgba8();
-            for pixel in bgra.pixels_mut() {
-                pixel.0.swap(0, 2);
-            }
-            Some(Arc::new(RenderImage::new([Frame::new(bgra)])))
-        })
+            Some(render_image(image.thumbnail(512, 512).into_rgba8()))
+        });
+        async move { task.await.ok().flatten() }
     }
+}
+
+fn decode_preview(hash: &str, orientation: Orientation) -> Option<Arc<RenderImage>> {
+    let (width, height) = match orientation {
+        Orientation::Landscape => (32, 24),
+        Orientation::Portrait => (24, 32),
+    };
+    let pixels = blurhash::decode(hash, width, height, 1.).ok()?;
+    Some(render_image(RgbaImage::from_raw(width, height, pixels)?))
+}
+
+fn render_image(mut bgra: RgbaImage) -> Arc<RenderImage> {
+    for pixel in bgra.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([Frame::new(bgra)]))
 }
