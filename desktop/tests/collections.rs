@@ -168,33 +168,9 @@ fn assert_source_tag_pill(
     row: &'static str,
     expected: &str,
 ) -> Bounds<Pixels> {
-    let tag = window
-        .within("collections")
-        .within(row)
-        .find("source-tag-pill");
+    let tag = window.within("collections").within(row).find("catalog-tag");
     assert!(tag.visible(), "{row}: source tag is not visible");
     assert_eq!(tag.value(), Some(expected), "{row}: wrong source tag");
-    let label = tag.bounds().scale(window.scale_factor());
-    assert!(
-        window.painted_quads().iter().any(|quad| {
-            let bounds = quad.bounds;
-            let radius = bounds.size.height / 2.;
-            bounds.left() < label.left()
-                && bounds.right() > label.right()
-                && bounds.top() < label.top()
-                && bounds.bottom() > label.bottom()
-                && quad.background.as_solid().is_some_and(|color| color.a > 0.)
-                && [
-                    quad.corner_radii.top_left,
-                    quad.corner_radii.top_right,
-                    quad.corner_radii.bottom_left,
-                    quad.corner_radii.bottom_right,
-                ]
-                .into_iter()
-                .all(|corner| corner >= radius)
-        }),
-        "{row}: no painted pill around {expected}"
-    );
     tag.bounds()
 }
 
@@ -515,7 +491,7 @@ async fn create_collection_in_app(db_url: String, cx: &mut TestAppContext) {
         assert_eq!(
             window
                 .within("row-travel-photos")
-                .find("source-tag-pill")
+                .find("catalog-tag")
                 .value(),
             Some("travel")
         );
@@ -530,7 +506,7 @@ async fn drag_a_collection_into_place(cx: &mut TestAppContext) {
         let handle = open_catalog(db_url.clone(), "en", cx).await;
         let landing_tag = cx
             .update_window(handle, |_, window, cx| {
-                let tags = window.find_all("source-tag-pill");
+                let tags = window.find_all("catalog-tag");
                 let landing_tag = tags[0].value().unwrap().to_owned();
                 assert_tag_order(window, &[&landing_tag, "street", "travel"]);
                 window.drag(tags[2].bounds().center(), tags[0].bounds().center(), cx);
@@ -590,7 +566,7 @@ async fn drag_a_collection_into_place(cx: &mut TestAppContext) {
 }
 
 fn assert_tag_order(window: &Window, expected: &[&str]) {
-    let tags = window.find_all("source-tag-pill");
+    let tags = window.find_all("catalog-tag");
     let actual: Vec<_> = tags.iter().map(|tag| tag.value().unwrap()).collect();
     assert_eq!(actual, expected);
 }

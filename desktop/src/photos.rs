@@ -4,7 +4,7 @@ mod variants;
 
 use crate::{
     app::run_in_background,
-    icons::DesktopIcon,
+    components::DesktopIcon,
     thumbnails::{ThumbnailState, Thumbnails},
 };
 use card::PhotoCard;

@@ -1,4 +1,7 @@
-use crate::{app::run_in_background, icons::DesktopIcon};
+use crate::{
+    app::run_in_background,
+    components::{DesktopIcon, compact_tag},
+};
 use core_victorhqc_com::{
     models::{
         collection::{Collection, Error as CollectionError},
@@ -19,7 +22,6 @@ use gpui_kit::{
         label::Label,
         select::{SearchableVec, Select, SelectItem, SelectState},
         sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
-        tag::Tag as TagPill,
         v_flex,
     },
     div,
@@ -490,11 +492,7 @@ impl CatalogView {
                     )
                     .child(Label::new(format!("/{}", collection.slug)).text_sm()),
             )
-            .child(
-                TagPill::secondary()
-                    .rounded_full()
-                    .child(Label::new(collection.source_tag.clone()).id("source-tag-pill")),
-            )
+            .child(compact_tag(&collection.source_tag, cx))
             .when(collection.is_landing, |this| {
                 this.child(Label::new(self.text("landing_collection")).text_sm())
             })
