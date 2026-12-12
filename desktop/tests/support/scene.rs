@@ -1,9 +1,10 @@
+#[path = "capture.rs"]
+mod capture;
+
 use gpui_kit::{
     AppContext, AtlasKey, AtlasTile, Bounds, Context, DevicePixels, HeadlessAppContext,
-    HeadlessAtlas, IntoElement, MonochromeSprite, NoopTextSystem, ParentElement, Pixels,
-    PlatformAtlas, PlatformHeadlessRenderer, PolychromeSprite, Render, Scene, Size, Styled, TileId,
-    Window,
-    assets::Assets,
+    HeadlessAtlas, IntoElement, NoopTextSystem, ParentElement, Pixels, PlatformAtlas, Render, Size,
+    Styled, TileId, Window,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
@@ -12,12 +13,10 @@ use gpui_kit::{
     px, size,
     test::TestWindowExt,
 };
-use image::{Rgba, RgbaImage};
+use image::Rgba;
 use std::{
     borrow::Cow,
-    cell::{Ref, RefCell},
     collections::BTreeMap,
-    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -37,26 +36,17 @@ impl<const N: usize> Render for IconReferences<N> {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct SceneRecorder {
     atlas: Arc<RecordingAtlas>,
-    sprites: Rc<RefCell<RecordedSprites>>,
-}
-
-#[derive(Default)]
-struct RecordedSprites {
-    icons: Vec<MonochromeSprite>,
-    images: Vec<PolychromeSprite>,
+    capture: capture::Capture,
 }
 
 impl SceneRecorder {
     pub(super) fn app(&self) -> HeadlessAppContext {
-        let recorder = self.clone();
-        let mut cx = HeadlessAppContext::with_platform(
-            Arc::new(NoopTextSystem),
-            Arc::new(Assets),
-            move || Ok(Some(Box::new(recorder.clone()))),
-        );
+        let mut cx = self
+            .capture
+            .app(Arc::new(NoopTextSystem), self.atlas.clone());
         cx.update(desktop::init);
         cx
     }
@@ -80,8 +70,8 @@ impl SceneRecorder {
 
     pub(super) fn painted_tile(&self, window: &Window, bounds: Bounds<Pixels>) -> AtlasTile {
         let bounds = bounds.scale(window.scale_factor());
-        let sprites = self.capture(window);
-        let mut matches = sprites.icons.iter().filter(|sprite| {
+        let sprites = self.capture.sprites(window);
+        let mut matches = sprites.monochrome.iter().filter(|sprite| {
             let center = sprite.bounds.center();
             bounds.contains(&center)
                 && sprite.content_mask.bounds.contains(&center)
@@ -98,7 +88,7 @@ impl SceneRecorder {
         bounds: Bounds<Pixels>,
     ) -> Rgba<u8> {
         let center = bounds.center().scale(window.scale_factor());
-        let sprites = self.capture(window);
+        let sprites = self.capture.sprites(window);
         let mut matches = sprites.images.iter().filter(|sprite| {
             sprite.bounds.contains(&center)
                 && sprite.content_mask.bounds.contains(&center)
@@ -110,33 +100,6 @@ impl SceneRecorder {
             "thumbnail painted multiple images"
         );
         self.atlas.image_centers.lock().unwrap()[&image.tile.tile_id]
-    }
-
-    fn capture(&self, window: &Window) -> Ref<'_, RecordedSprites> {
-        // GPUI hands the finished scene to the test renderer through its screenshot API.
-        window.render_to_image().expect("record painted sprites");
-        self.sprites.borrow()
-    }
-}
-
-impl PlatformHeadlessRenderer for SceneRecorder {
-    fn render_scene_to_image(
-        &mut self,
-        scene: &Scene,
-        _: Size<DevicePixels>,
-    ) -> gpui_kit::Result<RgbaImage> {
-        let mut sprites = self.sprites.borrow_mut();
-        sprites.icons.clone_from(&scene.monochrome_sprites);
-        sprites.images.clone_from(&scene.polychrome_sprites);
-        Ok(RgbaImage::default())
-    }
-
-    fn render_scene(&mut self, _: &Scene, _: Size<DevicePixels>) -> gpui_kit::Result<()> {
-        Ok(())
-    }
-
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.atlas.clone()
     }
 }
 

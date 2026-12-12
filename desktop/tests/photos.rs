@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+#[path = "support/appearance.rs"]
+mod appearance;
 #[path = "support/scene.rs"]
 mod scene;
 
@@ -12,7 +14,7 @@ use core_victorhqc_com::{
 use gpui_kit::{
     AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, TestAppContext, Window,
     base::{Root, test_support::texts},
-    component::ActiveTheme,
+    component::{ActiveTheme, ThemeMode},
     px, size,
     test::{TestAppContextExt, TestWindowExt},
 };
@@ -151,6 +153,37 @@ async fn only_photo(db_url: &str) -> (String, String, String) {
 }
 
 #[gpui_kit::test]
+async fn change_appearance_during_a_draft_upload(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let before = catalog.only_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "new-photo");
+    let fields = [
+        ("photo-upload-title", "A new photo"),
+        ("photo-upload-tags", "film, travel"),
+        ("photo-upload-recipe", "Classic"),
+    ];
+    let focus = cx
+        .update_window(handle, |_, window, cx| {
+            for (id, value) in fields {
+                window.click(id, cx);
+                window.input(value, cx);
+            }
+            window.focused(cx).unwrap()
+        })
+        .unwrap();
+
+    appearance::check_both_appearances(handle, cx, |window, _| {
+        assert!(focus.is_focused(window));
+        for (id, value) in fields {
+            assert_eq!(window.find(id).value(), Some(value));
+        }
+    });
+    assert_eq!(catalog.only_photo(), before);
+}
+
+#[gpui_kit::test]
 async fn new_photo_fields_and_actions_share_one_column(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
     let handle = open_photos(&catalog.db_url, cx).await;
@@ -175,6 +208,18 @@ async fn new_photo_fields_and_actions_share_one_column(cx: &mut TestAppContext) 
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn open_in_the_current_appearance(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    cx.update(desktop::init);
+    cx.open_window(size(px(820.), px(620.)), |window, cx| {
+        appearance::set_opposite_theme(window, cx);
+        let view = desktop::catalog_view(catalog.db_url, "en", window, cx);
+        assert_eq!(cx.theme().mode, ThemeMode::from(window.appearance()));
+        Root::new(view, window, cx)
+    });
 }
 
 #[gpui_kit::test]
@@ -232,6 +277,27 @@ fn destination_id(name: &str) -> &'static str {
         "Photos" => "0-1",
         _ => panic!("unknown destination {name}"),
     }
+}
+
+#[gpui_kit::test]
+async fn switch_appearance_while_browsing(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "photo-1").await;
+    click(handle, cx, "toggle-sidebar");
+
+    appearance::check_both_appearances(handle, cx, |window, cx| {
+        assert_sidebar_toggle(window, "Open sidebar");
+        assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+        let button = window
+            .find("replace-photo")
+            .bounds()
+            .scale(window.scale_factor());
+        assert!(window.painted_quads().iter().any(|quad| {
+            quad.bounds == button && quad.background.as_solid() == Some(cx.theme().primary)
+        }));
+    });
 }
 
 #[gpui_kit::test]
