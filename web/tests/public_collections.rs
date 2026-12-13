@@ -5,6 +5,163 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use site::{LEGACY_SLUGS, Site};
 
+const DESCRIBED_PHOTO: &str =
+    "UPDATE photos SET description = 'Rain & light: <dusk>!' WHERE id = 'street-earlier';";
+const MOBILE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148";
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn open_a_described_photo_through_graphql() {
+    let site = Site::start(DESCRIBED_PHOTO).await;
+    let response: Value = site
+        .client
+        .post(format!("{}/graphql", site.api_url))
+        .json(&json!({
+            "query": r#"{ photo(id: "street-earlier") { description } }"#,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        response["data"]["photo"]["description"], "Rain & light: <dusk>!",
+        "{response}"
+    );
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn open_a_described_photo_as_text() {
+    let site = Site::start(DESCRIBED_PHOTO).await;
+    for agent in ["Mozilla/5.0", MOBILE] {
+        let page = site
+            .page_with_agent("/photography/street/street-earlier", agent)
+            .await;
+        assert_eq!(page.descriptions, ["Rain & light: <dusk>!"]);
+        assert_eq!(
+            page.html.matches("Rain &amp; light: &lt;dusk&gt;!").count(),
+            1
+        );
+        assert!(!page.html.contains("<dusk>"));
+        assert!(page.html.contains("<h1>street-earlier"));
+        assert_eq!(
+            page.class_attributes("progressive-image", "alt"),
+            ["street-earlier"]
+        );
+        let size = if agent == MOBILE { "Sm" } else { "Md" };
+        assert_eq!(
+            page.class_attributes("progressive-image", "src"),
+            [format!("{}/v1/images/{size}/street-earlier", site.api_url)]
+        );
+        assert_eq!(
+            page.class_attributes("one-photo__right-arrow", "hx-get"),
+            ["/one_photo/street/street-middle"]
+        );
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn open_a_photo_on_desktop_with_title_and_optional_description() {
+    let site = Site::start(DESCRIBED_PHOTO).await;
+    for route in ["photography", "one_photo"] {
+        for (id, expected) in [
+            (
+                "street-earlier",
+                r#"<strong>street-earlier</strong> · <span class="one-photo__description">Rain &amp; light: &lt;dusk&gt;!</span>"#,
+            ),
+            ("street-middle", "<strong>street-middle</strong>"),
+        ] {
+            let path = format!("/{route}/street/{id}");
+            let page = site.page(&path).await;
+            let caption = page.desktop_caption();
+            assert_eq!(
+                caption.split_whitespace().collect::<Vec<_>>().join(" "),
+                expected,
+                "{path}"
+            );
+        }
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn open_a_described_photo_on_mobile_between_title_and_metadata() {
+    let site = Site::start(DESCRIBED_PHOTO).await;
+    for route in ["photography", "one_photo"] {
+        let path = format!("/{route}/street/street-earlier");
+        let page = site.page_with_agent(&path, MOBILE).await;
+        assert_eq!(page.descriptions, ["Rain & light: <dusk>!"]);
+        let slot = page.mobile_description_slot();
+        assert!(slot.contains("one-photo__description"), "{path}");
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn navigate_between_photos() {
+    let site = Site::start(
+        "UPDATE photos SET description = 'Morning fog' WHERE id = 'street-earlier';
+         UPDATE photos SET description = 'Noon sun' WHERE id = 'street-middle';",
+    )
+    .await;
+    for agent in ["Mozilla/5.0", MOBILE] {
+        let gallery = site.page_with_agent("/photography/street", agent).await;
+        let open = gallery.attributes("img", "hx-get")[0];
+        let first = site.page_with_agent(open, agent).await;
+        assert_eq!(first.html.contains("photo-info__wrapper"), agent == MOBILE);
+        assert_eq!(first.descriptions, ["Morning fog"]);
+        assert!(!first.html.contains("Noon sun"));
+
+        let next = first.class_attributes("one-photo__right-arrow", "hx-get")[0];
+        let second = site.page_with_agent(next, agent).await;
+        assert_eq!(second.descriptions, ["Noon sun"]);
+        assert!(!second.html.contains("Morning fog"));
+
+        let prev = second.class_attributes("one-photo__left-arrow", "hx-get")[0];
+        let back = site.page_with_agent(prev, agent).await;
+        assert_eq!(back.descriptions, ["Morning fog"]);
+        assert!(!back.html.contains("Noon sun"));
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn omit_absent_descriptions() {
+    let site = Site::start(
+        "UPDATE photos SET description = 'Removed' WHERE id = 'street-middle';
+         UPDATE photos SET description = NULL WHERE id = 'street-middle';",
+    )
+    .await;
+    for id in ["street-earlier", "street-middle"] {
+        for route in ["photography", "one_photo"] {
+            let path = format!("/{route}/street/{id}");
+            for agent in ["Mozilla/5.0", MOBILE] {
+                let page = site.page_with_agent(&path, agent).await;
+                assert!(page.attributes("img", "alt").contains(&id));
+                assert!(
+                    page.class_attributes("one-photo__description", "class")
+                        .is_empty(),
+                    "{path} ({agent})"
+                );
+                if agent == MOBILE {
+                    assert_eq!(page.mobile_description_slot(), "", "{path}");
+                } else {
+                    assert_eq!(
+                        page.desktop_caption(),
+                        format!("<strong>{id}</strong>"),
+                        "{path}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[actix_web::test]
 #[ignore = "requires the API binary; see README"]
 async fn a_data_change_adds_a_public_collection() {

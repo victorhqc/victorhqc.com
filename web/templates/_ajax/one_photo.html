@@ -43,10 +43,16 @@
   <div class="one-photo__photo-wrapper">
     <div class="one-photo__container">
       {% if is_mobile %}
-      {{ c::open_photo_no_info(data=photo.photo, min="Sm", max="Hd") }}
-      {{ i::photo_info(data=photo.photo) }}
+        {{ c::open_photo_no_info(data=photo.photo, min="Sm", max="Hd") }}
+        {{ i::photo_info(data=photo.photo) }}
       {% else %}
-      {{ c::open_photo(data=photo.photo, min="Md", max="HdPlus") }}
+        {{ c::open_photo(data=photo.photo, min="Md", max="HdPlus") }}
+        <p class="one-photo__caption">
+          <strong>{{ photo.photo.title }}</strong>
+          {% if photo.photo.description %}
+            · <span class="one-photo__description">{{ photo.photo.description }}</span>
+          {% endif %}
+        </p>
       {% endif %}
     </div>
   </div>
@@ -58,12 +64,8 @@
     delete window.__active_collection__;
   }
 
-  if (window.__open_photo__) {
-    delete window.__open_photo__;
-  }
-
   window.__active_collection__ = {{ collection_route | json_encode() | safe }};
-  window.__open_photo__ = {{ photo | json_encode() | safe }};
+  document.title = `victorhqc.com - ${document.querySelector(".open-photo img").alt}`;
 })();
 </script>
 {% if not is_mobile %}

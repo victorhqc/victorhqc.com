@@ -1,5 +1,5 @@
-.open-photo__photo-wrapper {
-  @apply h-full w-full;
+.open-photo .photo-wrapper {
+  @apply h-auto p-3;
 }
 
 .photo--visible {

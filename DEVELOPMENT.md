@@ -80,12 +80,21 @@ For Windows
 scripts\windows\exiftool.bat
 ```
 
-And to run the CLI
+Run the CLI from the repository root. Put `dev` (default) or `prod` and
+`--release` before the command. The target selects the same catalog and AWS
+profile as Desktop; `--release` only changes the build. The `--` separator
+before the command is optional.
 
 ```sh
-cargo run -p cli-victorhqc-com
-cargo run -p cli-victorhqc-com -- --help
+./scripts/unix/run.cli.sh --help
+./scripts/unix/run.cli.sh create --source "My photo.jpg"
+./scripts/unix/run.cli.sh dev --release -- collection list
+./scripts/unix/run.cli.sh prod inspect --id PHOTO_ID
 ```
+
+`create` without `--title` and `--tags` reads the title and tags from stdin.
+You can answer the prompts in the terminal or pipe one answer per line.
+An unknown Fujifilm recipe may prompt for a third line.
 
 ### Manage local collections
 
@@ -294,14 +303,26 @@ reopen the catalog without a storage target and compare the app with the CLI.
 
 ## API Development
 
-Run the project
+The API and Desktop use the same catalog, AWS profile and bucket for each
+target. Both default to `dev`. Only `prod` selects production data; `--release`
+changes the build profile, not the target.
 
 ```sh
-cargo run -p api-victorhqc-com
+./scripts/unix/run.api.sh                 # dev, port 7878
+./scripts/unix/run.api.sh dev --release   # dev, port 9999
+./scripts/unix/run.api.sh prod --release  # production catalog and bucket, port 9999
 
 # With hot reload
 bacon
 ```
+
+Debug builds migrate the selected catalog at startup. Before running a release
+build, apply pending migrations with `./scripts/unix/run.migrations.sh` for
+the same target. Set `ROCKET_CACHED_PHOTO_TAGS` if you want to warm the image cache.
+
+To check a description locally, edit a development photo, start the API, then
+start or restart the website. The website prefetches collections at startup.
+Open the photo directly and from its gallery, then use Next and Prev.
 
 ## Web Frontend Development
 
@@ -320,21 +341,21 @@ to avoid problems caused by 3rd parties as much as possible.
 ./scripts/unix/web-dependencies.sh
 ```
 
-For local development, set this variable in the shell that runs Cargo:
+Start the API first, then run the website in another terminal with the same
+build profile. The launcher builds the website before starting it.
 
 ```sh
-export WEB_REUSE_REGEXES=true
+./scripts/unix/run.web.sh            # web 7879, API 7878
+./scripts/unix/run.web.sh --release  # web 9998, API 9999
 ```
 
-The web build then reuses `web/regexes.yaml` without a network request. If the
-file is missing or empty, the build downloads it. Unset the variable to fetch
-a fresh copy the next time the web build script runs.
-
-Make sure the API is running and then run the following
+`run.web.sh` reuses `web/regexes.yaml` unless it is missing or empty. Set
+`WEB_REUSE_REGEXES=false` to download a fresh copy. With Cargo or Bacon,
+set `WEB_REUSE_REGEXES=true` to reuse the file.
 
 ```sh
 # With hot reload
-bacon web
+WEB_REUSE_REGEXES=true bacon web
 ```
 
 ### Public collection tests
@@ -383,24 +404,22 @@ To make sure the API runs smoothly, running stress tests is encouraged.
 cargo install drill
 ```
 
-Copy the script and benchmark file
+Copy the benchmark files and replace their example values.
 
 ```sh
-cp scripts/unix/run.api.example.sh scripts/unix/run.api.sh
 cp stress-tests/benchmark.example.yml stress-tests/benchmark.yml
 cp stress-tests/benchmark.web.example.yml stress-tests/benchmark.web.yml
 ```
 
-And replace the values in the script and benchmark file
-
 ### How to run
 
-Make sure the API is running
+Start the API and website in separate terminals. Use `--release` for both
+to match the benchmark URLs (API 9999, web 9998).
 
 ```sh
-cargo build --release
-./scripts/unix/run.api.sh
-./scripts/unix/run.web.sh
+./scripts/unix/run.api.sh --release
+
+./scripts/unix/run.web.sh --release
 ```
 
 Then run the stress tests
