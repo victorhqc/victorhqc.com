@@ -11,8 +11,8 @@ use core_victorhqc_com::{
 };
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, WindowAppearance,
+    ParentElement, PromptButton, PromptLevel, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
     base::StyledExt,
     component::{
         ActiveTheme, Disableable, IconName, Sizable, Theme, TitleBar,
@@ -30,18 +30,20 @@ use gpui_kit::{
     px,
 };
 use rust_i18n::t;
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 mod appearance_tests;
 
-gpui_kit::actions!(desktop, [CancelCreateCollection, ToggleSidebar]);
+gpui_kit::actions!(desktop, [CancelCollection, SaveCollection, ToggleSidebar]);
 
-const CREATE_FORM_CONTEXT: &str = "CreateCollectionForm";
+const FORM_CONTEXT: &str = "CollectionForm";
 const SIDEBAR_WIDTH: gpui_kit::Pixels = px(152.);
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("escape", CancelCreateCollection, Some(CREATE_FORM_CONTEXT)),
+        KeyBinding::new("escape", CancelCollection, Some(FORM_CONTEXT)),
+        KeyBinding::new("cmd-s", SaveCollection, Some("EditCollection")),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
     ]);
 }
@@ -111,7 +113,7 @@ fn build_catalog(
             focus,
             _restore_focus: restore_focus,
             scroll: ScrollHandle::new(),
-            saving: false,
+            busy: false,
             error: None,
         }
     })
@@ -122,6 +124,14 @@ async fn open_catalog(db_url: &str) -> gpui_kit::Result<(Vec<Collection>, Vec<St
     let collections = Collection::list(&mut conn).await?;
     let tags = Tag::list_active_names(&mut conn).await?;
     Ok((collections, tags))
+}
+
+async fn load_source_counts(db_url: &str) -> gpui_kit::Result<BTreeMap<String, i64>> {
+    let mut conn = SqliteConnection::connect(db_url).await?;
+    Ok(Tag::list_active_with_photo_counts(&mut conn)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 #[derive(Clone)]
@@ -151,28 +161,74 @@ impl SelectItem for SourceTag {
     }
 }
 
-struct CreateForm {
+enum FormTarget {
+    Create(Entity<InputState>),
+    Edit {
+        original: Collection,
+        counts: BTreeMap<String, i64>,
+    },
+}
+
+struct CollectionForm {
+    target: FormTarget,
     title: Entity<InputState>,
-    slug: Entity<InputState>,
     tag: Entity<SelectState<SearchableVec<SourceTag>>>,
     has_tags: bool,
 }
 
-impl CreateForm {
-    fn new(tags: Vec<String>, window: &mut Window, cx: &mut App) -> Self {
+impl CollectionForm {
+    fn new(tags: Vec<String>, target: FormTarget, window: &mut Window, cx: &mut App) -> Self {
+        let title = match &target {
+            FormTarget::Edit { original, .. } => original.title.clone(),
+            FormTarget::Create(_) => String::new(),
+        };
+        let has_tags = !tags.is_empty();
+        let tag = cx.new(|cx| {
+            let items = tags.into_iter().map(SourceTag).collect::<Vec<_>>();
+            let mut select =
+                SelectState::new(SearchableVec::new(items), None, window, cx).searchable(true);
+            if let FormTarget::Edit { original, .. } = &target {
+                select.set_selected_value(&original.source_tag, window, cx);
+            }
+            select
+        });
         Self {
-            title: cx.new(|cx| InputState::new(window, cx)),
-            slug: cx.new(|cx| InputState::new(window, cx)),
-            has_tags: !tags.is_empty(),
-            tag: cx.new(|cx| {
-                let tags: Vec<_> = tags.into_iter().map(SourceTag).collect();
-                SelectState::new(SearchableVec::new(tags), None, window, cx).searchable(true)
-            }),
+            target,
+            title: cx.new(|cx| InputState::new(window, cx).default_value(title)),
+            has_tags,
+            tag,
         }
+    }
+
+    fn changes(&self, cx: &App) -> Option<CatalogEdit> {
+        let FormTarget::Edit { original, .. } = &self.target else {
+            return None;
+        };
+        let title = self.title.read(cx).value();
+        let title = (title.as_ref() != original.title).then(|| title.to_string());
+        let tag = self
+            .tag
+            .read(cx)
+            .selected_value()
+            .filter(|name| **name != original.source_tag)
+            .cloned();
+        if title.is_none() && tag.is_none() {
+            return None;
+        }
+        Some(CatalogEdit::Update {
+            slug: original.slug.clone(),
+            title,
+            tag,
+        })
     }
 }
 
 enum CatalogEdit {
+    Update {
+        slug: String,
+        title: Option<String>,
+        tag: Option<String>,
+    },
     Append {
         title: String,
         slug: String,
@@ -184,31 +240,42 @@ enum CatalogEdit {
     },
     SetLanding {
         slug: String,
-        allow_empty_homepage: bool,
     },
 }
 
 impl CatalogEdit {
-    async fn save(self, db_url: String) -> Result<Vec<Collection>, CollectionError> {
-        let mut conn = SqliteConnection::connect(&db_url)
+    async fn save(
+        &self,
+        db_url: &str,
+        allow_empty_homepage: bool,
+    ) -> Result<Vec<Collection>, CollectionError> {
+        let mut conn = SqliteConnection::connect(db_url)
             .await
             .map_err(|source| match self {
+                Self::Update { .. } => CollectionError::Edit { source },
                 Self::Append { .. } => CollectionError::Create { source },
                 Self::Move { .. } => CollectionError::Reorder { source },
                 Self::SetLanding { .. } => CollectionError::Landing { source },
             })?;
         match self {
+            Self::Update { slug, title, tag } => {
+                Collection::edit(
+                    &mut conn,
+                    slug,
+                    title.as_deref(),
+                    tag.as_deref(),
+                    allow_empty_homepage,
+                )
+                .await?;
+            }
             Self::Append { title, slug, tag } => {
-                Collection::append(&mut conn, &title, &slug, &tag).await?;
+                Collection::append(&mut conn, title, slug, tag).await?;
             }
             Self::Move { slug, position } => {
-                Collection::reorder(&mut conn, &slug, position).await?;
+                Collection::reorder(&mut conn, slug, *position).await?;
             }
-            Self::SetLanding {
-                slug,
-                allow_empty_homepage,
-            } => {
-                Collection::set_landing(&mut conn, &slug, allow_empty_homepage).await?;
+            Self::SetLanding { slug } => {
+                Collection::set_landing(&mut conn, slug, allow_empty_homepage).await?;
             }
         }
         Collection::list(&mut conn).await
@@ -260,7 +327,7 @@ struct CatalogView {
     db_url: String,
     locale: &'static str,
     tags: Option<Vec<String>>,
-    form: Option<CreateForm>,
+    form: Option<CollectionForm>,
     collections: Vec<Collection>,
     photos: Option<Entity<crate::photos::PhotosView>>,
     destination: Destination,
@@ -268,7 +335,7 @@ struct CatalogView {
     focus: FocusHandle,
     _restore_focus: Subscription,
     scroll: ScrollHandle,
-    saving: bool,
+    busy: bool,
     error: Option<SharedString>,
 }
 
@@ -277,7 +344,41 @@ impl CatalogView {
         t!(key, locale = self.locale).into_owned().into()
     }
 
+    fn editor(&self) -> Option<&CollectionForm> {
+        self.form
+            .as_ref()
+            .filter(|form| matches!(form.target, FormTarget::Edit { .. }))
+    }
+
     fn navigate(&mut self, destination: Destination, window: &mut Window, cx: &mut Context<Self>) {
+        if self.destination == destination || self.busy {
+            return;
+        }
+        if let Some(form) = self.editor() {
+            if form.changes(cx).is_some() {
+                let answer = window.prompt(
+                    PromptLevel::Warning,
+                    &self.text("discard_changes"),
+                    None,
+                    &[
+                        PromptButton::cancel(self.text("stay")),
+                        PromptButton::ok(self.text("discard")),
+                    ],
+                    cx,
+                );
+                cx.spawn_in(window, async move |view, cx| {
+                    if matches!(answer.await, Ok(1)) {
+                        let _ = view.update_in(cx, |view, window, cx| {
+                            view.cancel_form(cx);
+                            view.navigate(destination, window, cx);
+                        });
+                    }
+                })
+                .detach();
+                return;
+            }
+            self.cancel_form(cx);
+        }
         if destination == Destination::Photos && self.photos.is_none() {
             let photos = cx.new(|cx| {
                 crate::photos::PhotosView::new(self.db_url.clone(), self.locale, window, cx)
@@ -294,31 +395,67 @@ impl CatalogView {
         cx.notify();
     }
 
-    fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tags) = &self.tags {
-            let form = CreateForm::new(tags.clone(), window, cx);
-            form.title.update(cx, |title, cx| title.focus(window, cx));
-            self.form = Some(form);
-            self.error = None;
-            self.scroll.scroll_to_bottom();
-            cx.notify();
+    fn open_editor(&mut self, original: Collection, window: &mut Window, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let url = self.db_url.clone();
+        let load = run_in_background(cx, async move { load_source_counts(&url).await });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = load.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.busy = false;
+                match result {
+                    Ok(counts) => {
+                        view.tags = Some(counts.keys().cloned().collect());
+                        view.open_form(FormTarget::Edit { original, counts }, window, cx);
+                    }
+                    Err(error) => {
+                        eprintln!("{error}");
+                        view.show_error("open_failed", cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_form(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tags) = &self.tags else { return };
+        match &target {
+            FormTarget::Edit { original, .. } => self
+                .scroll
+                .scroll_to_item(original.navigation_position as usize),
+            FormTarget::Create(_) => self.scroll.scroll_to_bottom(),
         }
+        let form = CollectionForm::new(tags.clone(), target, window, cx);
+        cx.observe(&form.tag, |_, _, cx| cx.notify()).detach();
+        form.title.update(cx, |title, cx| title.focus(window, cx));
+        self.form = Some(form);
+        self.error = None;
+        cx.notify();
     }
 
     fn cancel_form(&mut self, cx: &mut Context<Self>) {
-        if !self.saving {
+        if !self.busy {
             self.form = None;
             self.error = None;
             cx.notify();
         }
     }
 
-    fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.form.as_ref().filter(|_| !self.saving) else {
+    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_ref().filter(|_| !self.busy) else {
             return;
         };
+        let FormTarget::Create(input) = &form.target else {
+            return match form.changes(cx) {
+                Some(edit) => self.edit(edit, window, cx),
+                None => self.cancel_form(cx),
+            };
+        };
         let title = form.title.read(cx).value().trim().to_owned();
-        let slug = form.slug.read(cx).value().trim().to_owned();
+        let slug = input.read(cx).value().trim().to_owned();
         if title.is_empty() || slug.is_empty() {
             return self.show_error("required_fields", cx);
         }
@@ -329,44 +466,45 @@ impl CatalogView {
     }
 
     fn edit(&mut self, edit: CatalogEdit, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving {
+        if self.busy {
             return;
         }
+        self.submit(edit, false, window, cx);
+    }
+
+    fn submit(
+        &mut self,
+        edit: CatalogEdit,
+        allow_empty_homepage: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.error = None;
-        self.saving = true;
+        self.busy = true;
         cx.notify();
 
-        let append = matches!(&edit, CatalogEdit::Append { .. });
-        let landing = match &edit {
-            CatalogEdit::SetLanding { slug, .. } => Some(slug.clone()),
-            _ => None,
-        };
-        let save = run_in_background(cx, edit.save(self.db_url.clone()));
+        let db_url = self.db_url.clone();
+        let save = run_in_background(cx, async move {
+            let result = edit.save(&db_url, allow_empty_homepage).await;
+            (edit, result)
+        });
         cx.spawn_in(window, async move |view, cx| {
-            let result = save.await;
+            let (edit, result) = save.await;
             let _ = view.update_in(cx, |view, window, cx| {
-                if let (Some(slug), Err(CollectionError::HomepageConfirmation)) = (landing, &result)
-                {
+                if matches!(result, Err(CollectionError::HomepageConfirmation)) {
                     return confirm_empty_homepage(
                         view.locale,
                         window,
                         cx,
                         move |view, confirmed, window, cx| {
-                            view.saving = false;
+                            view.busy = false;
                             if confirmed {
-                                view.edit(
-                                    CatalogEdit::SetLanding {
-                                        slug,
-                                        allow_empty_homepage: true,
-                                    },
-                                    window,
-                                    cx,
-                                );
+                                view.submit(edit, true, window, cx);
                             }
                         },
                     );
                 }
-                view.saving = false;
+                view.busy = false;
                 let saved = matches!(&result, Ok(_) | Err(CollectionError::List { .. }));
                 match result {
                     Ok(collections) => {
@@ -379,9 +517,16 @@ impl CatalogView {
                     }
                     Err(error) => view.error = Some(view.save_error(error)),
                 }
-                if saved && append {
+                if saved
+                    && matches!(
+                        edit,
+                        CatalogEdit::Append { .. } | CatalogEdit::Update { .. }
+                    )
+                {
                     view.form = None;
-                    view.scroll.scroll_to_bottom();
+                    if matches!(edit, CatalogEdit::Append { .. }) {
+                        view.scroll.scroll_to_bottom();
+                    }
                 }
                 cx.notify();
             });
@@ -396,6 +541,7 @@ impl CatalogView {
 
     fn save_error(&self, error: CollectionError) -> SharedString {
         match error {
+            CollectionError::InvalidTitle => self.text("required_title"),
             CollectionError::InactiveSourceTag { .. } => self.text("inactive_tag"),
             CollectionError::SlugInUse { .. } => self.text("slug_in_use"),
             CollectionError::List { .. } => {
@@ -413,7 +559,8 @@ impl CatalogView {
         }
     }
 
-    fn render_form(&self, form: &CreateForm, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_form(&self, form: &CollectionForm, cx: &mut Context<Self>) -> impl IntoElement {
+        let creating = matches!(form.target, FormTarget::Create(_));
         let field = |key: &'static str, input: &Entity<InputState>| {
             let label = self.text(key);
             v_flex()
@@ -423,17 +570,35 @@ impl CatalogView {
                     Input::new(input)
                         .id(key)
                         .aria_label(label)
-                        .disabled(self.saving),
+                        .disabled(self.busy),
                 )
         };
         let no_matches = self.text("no_tag_matches");
+        let selected = form.tag.read(cx).selected_value();
+        let placeholder = match &form.target {
+            FormTarget::Edit { original, .. } if selected.is_none() => t!(
+                "unavailable_source",
+                locale = self.locale,
+                name = &original.source_tag
+            )
+            .into_owned()
+            .into(),
+            _ => self.text("choose_tag"),
+        };
         v_flex()
             .gap_3()
-            .key_context(CREATE_FORM_CONTEXT)
-            .on_action(cx.listener(|view, _: &CancelCreateCollection, _, cx| view.cancel_form(cx)))
-            .child(Label::new(self.text("create_collection")).font_semibold())
+            .key_context(FORM_CONTEXT)
+            .on_action(cx.listener(|view, _: &CancelCollection, _, cx| view.cancel_form(cx)))
+            .when(creating, |this| {
+                this.child(Label::new(self.text("create_collection")).font_semibold())
+            })
             .child(field("title", &form.title))
-            .child(field("slug", &form.slug))
+            .map(|this| match &form.target {
+                FormTarget::Create(slug) => this.child(field("slug", slug)),
+                FormTarget::Edit { original, .. } => {
+                    this.child(Label::new(format!("/{}", original.slug)).id("readonly-slug"))
+                }
+            })
             .child(
                 v_flex()
                     .gap_1()
@@ -442,16 +607,31 @@ impl CatalogView {
                         Select::new(&form.tag)
                             .id("source-tag")
                             .accessibility_label(self.text("source_tag"))
-                            .placeholder(self.text("choose_tag"))
+                            .placeholder(placeholder)
                             .search_placeholder(self.text("search_tags"))
                             .empty(move |_, _| {
                                 Label::new(no_matches.clone()).id("no-tag-matches").p_2()
                             })
-                            .disabled(self.saving || !form.has_tags),
+                            .disabled(self.busy || !form.has_tags),
                     ),
             )
             .when(!form.has_tags, |this| {
                 this.child(Label::new(self.text("no_active_tags")))
+            })
+            .map(|this| {
+                let FormTarget::Edit { counts, .. } = &form.target else {
+                    return this;
+                };
+                let count = selected
+                    .and_then(|name| counts.get(name))
+                    .copied()
+                    .unwrap_or(0);
+                this.child(
+                    Label::new(
+                        t!("member_count", locale = self.locale, count = count).into_owned(),
+                    )
+                    .id("member-count"),
+                )
             })
             .child(
                 h_flex()
@@ -461,19 +641,25 @@ impl CatalogView {
                         Button::new("cancel-collection")
                             .secondary()
                             .label(self.text("cancel"))
-                            .disabled(self.saving)
+                            .disabled(self.busy)
                             .on_click(cx.listener(|view, _, _, cx| view.cancel_form(cx))),
                     )
                     .child(
-                        Button::new("create-collection")
-                            .primary()
-                            .label(self.text(if self.saving {
-                                "saving"
-                            } else {
-                                "create_collection"
-                            }))
-                            .disabled(self.saving || !form.has_tags)
-                            .on_click(cx.listener(|view, _, window, cx| view.create(window, cx))),
+                        Button::new(if creating {
+                            "create-collection"
+                        } else {
+                            "save-collection"
+                        })
+                        .primary()
+                        .label(self.text(if self.busy {
+                            "saving"
+                        } else if creating {
+                            "create_collection"
+                        } else {
+                            "save"
+                        }))
+                        .disabled(self.busy || (creating && !form.has_tags))
+                        .on_click(cx.listener(|view, _, window, cx| view.save_form(window, cx))),
                     ),
             )
     }
@@ -486,10 +672,13 @@ impl CatalogView {
             title = &collection.title,
         );
         let position = collection.navigation_position;
+        let collection_to_edit = collection.clone();
         let slug = collection.slug.clone();
         let view = cx.weak_entity();
+        let edit_label = self.text("edit");
         let set_landing = self.text("set_landing");
-        let disabled = collection.is_landing || self.saving;
+        let busy = self.busy || self.form.is_some();
+        let disabled = collection.is_landing || busy;
         let payload = DraggedCollection {
             slug: collection.slug.clone(),
             title: collection.title.clone().into(),
@@ -502,7 +691,7 @@ impl CatalogView {
             .py_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(!self.saving, |row| {
+            .when(!busy, |row| {
                 row.cursor_move()
                     .on_drag(payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
                     .drag_over::<DraggedCollection>(move |style, drag, _, cx| {
@@ -547,18 +736,28 @@ impl CatalogView {
                 )
             })
             .context_menu(move |menu, _, _| {
+                let editor = view.clone();
+                let collection = collection_to_edit.clone();
+                let menu = menu.item(
+                    PopupMenuItem::new(edit_label.clone())
+                        .icon(DesktopIcon::Pencil)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = editor.update(cx, |view, cx| {
+                                view.open_editor(collection.clone(), window, cx);
+                            });
+                        }),
+                );
                 let view = view.clone();
                 let slug = slug.clone();
-                menu.item(
+                menu.separator().item(
                     PopupMenuItem::new(set_landing.clone())
+                        .icon(DesktopIcon::House)
                         .disabled(disabled)
                         .on_click(move |_, window, cx| {
                             let _ = view.update(cx, |view, cx| {
                                 view.edit(
-                                    CatalogEdit::SetLanding {
-                                        slug: slug.clone(),
-                                        allow_empty_homepage: false,
-                                    },
+                                    CatalogEdit::SetLanding { slug: slug.clone() },
                                     window,
                                     cx,
                                 );
@@ -582,19 +781,28 @@ impl CatalogView {
             .children(
                 self.collections
                     .iter()
-                    .map(|collection| self.collection_row(collection, cx)),
+                    .map(|collection| {
+                        if let Some(form) = &self.form
+                            && matches!(&form.target, FormTarget::Edit {original, ..} if original.slug == collection.slug)
+                        {
+                            return div().p_3().child(self.render_form(form, cx)).into_any_element();
+                        }
+                        self.collection_row(collection, cx).into_any_element()
+                    }),
             )
             .child(div().id("collection-list-footer").p_3().map(|footer| {
-                if let Some(form) = &self.form {
+                if let Some(form) = &self.form && matches!(form.target, FormTarget::Create(_)) {
                     footer.child(self.render_form(form, cx))
                 } else {
                     footer.child(
                         Button::new("add-collection")
                             .primary()
                             .icon(DesktopIcon::Plus)
+                            .disabled(self.busy || self.form.is_some())
                             .label(self.text("add_collection"))
                             .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_form(window, cx);
+                                let slug = cx.new(|cx| InputState::new(window, cx));
+                                view.open_form(FormTarget::Create(slug), window, cx);
                             })),
                     )
                 }
@@ -723,6 +931,11 @@ impl Render for CatalogView {
             .size_full()
             .bg(cx.theme().background)
             .track_focus(&self.focus)
+            .when(self.editor().is_some(), |this| {
+                this.key_context("EditCollection").on_action(
+                    cx.listener(|view, _: &SaveCollection, window, cx| view.save_form(window, cx)),
+                )
+            })
             .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| view.toggle_sidebar(cx)))
             .child(self.render_title_bar(cx))
             .child(

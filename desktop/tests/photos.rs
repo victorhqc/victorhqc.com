@@ -19,7 +19,7 @@ use gpui_kit::{
     base::{Root, test_support::texts},
     component::{ActiveTheme, IconName, IconNamed, Theme, ThemeMode},
     point, px, size,
-    test::{TestAppContextExt, TestWindowExt},
+    test::{TestAppContextExt, TestQueryExt, TestWindowExt},
 };
 use image::{Rgb, RgbImage};
 use scene::SceneRecorder;
@@ -490,7 +490,42 @@ fn toggle_the_sidebar_without_leaving_the_current_view_renders_the_supplied_icon
     .unwrap();
 }
 
-fn open_recorded_photos(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindowHandle {
+#[test]
+fn collection_context_menu_renders_the_supplied_icons_and_divider() {
+    let catalog = Catalog::new();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let [pencil, house] = recorder.reference_icons(
+        &mut cx,
+        [
+            ("pencil.svg", include_bytes!("../assets/icons/pencil.svg")),
+            ("house.svg", include_bytes!("../assets/icons/house.svg")),
+        ],
+    );
+    let handle = open_recorded_catalog(&catalog.db_url, &mut cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click("collection-street", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (label, expected) in [("Edit", pencil), ("Set as landing collection", house)] {
+            let item = window.within("popup-menu").find_by_label(label);
+            assert_eq!(
+                recorder.painted_svg_path(window, item.bounds()),
+                recorder.svg_path(expected),
+                "{label}"
+            );
+        }
+        let divider = window.within("popup-menu").find(1usize);
+        assert_eq!(divider.label(), None);
+        assert!(divider.visible());
+    })
+    .unwrap();
+}
+
+fn open_recorded_catalog(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindowHandle {
     if env::var_os("AWS_BUCKET_NAME").is_some() {
         cx.allow_parking();
     }
@@ -504,6 +539,11 @@ fn open_recorded_photos(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindowH
     wait_for_recorded(cx, handle, "the collection list", |window| {
         window.try_find("add-collection").is_some()
     });
+    handle
+}
+
+fn open_recorded_photos(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindowHandle {
+    let handle = open_recorded_catalog(db_url, cx);
     cx.update_window(handle, |_, window, cx| {
         click_destination(window, "Photos", cx);
     })
@@ -1042,6 +1082,27 @@ fn assert_other_sections_unchanged(window: &mut Window) {
             "{photo} should remain visible in {section}"
         );
     }
+}
+
+#[gpui_kit::test]
+async fn only_the_collection_list_exposes_the_editor(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "by-collection");
+    cx.update_window(handle, |_, window, cx| {
+        window
+            .within("group-street")
+            .right_click("section-title", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Edit").is_none());
+        assert!(window.try_find("save-collection").is_none());
+        assert_read_only_heading(window, "group-street");
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

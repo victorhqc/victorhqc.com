@@ -14,6 +14,21 @@ add_collection:
 create_collection:
   en: Create collection
   es-MX: Crear colección
+edit:
+  en: Edit
+  es-MX: Editar
+save:
+  en: Save
+  es-MX: Guardar
+discard_changes:
+  en: Discard unsaved collection changes?
+  es-MX: ¿Descartar los cambios sin guardar de la colección?
+stay:
+  en: Stay
+  es-MX: Quedarme
+discard:
+  en: Discard
+  es-MX: Descartar
 cancel:
   en: Cancel
   es-MX: Cancelar
@@ -32,6 +47,12 @@ slug:
 source_tag:
   en: Source tag
   es-MX: Etiqueta de origen
+unavailable_source:
+  en: "%{name} (unavailable)"
+  es-MX: "%{name} (no disponible)"
+member_count:
+  en: "Photos: %{count}"
+  es-MX: "Fotos: %{count}"
 choose_tag:
   en: Choose an active tag
   es-MX: Elige una etiqueta activa
@@ -83,6 +104,9 @@ list_failed:
 required_fields:
   en: Enter a title and URL slug.
   es-MX: Escribe un título y un slug para la URL.
+required_title:
+  en: Enter a title.
+  es-MX: Escribe un título.
 required_tag:
   en: Choose an active source tag.
   es-MX: Elige una etiqueta de origen activa.

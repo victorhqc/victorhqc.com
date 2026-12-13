@@ -102,7 +102,10 @@ impl SceneRecorder {
     }
 
     pub(super) fn painted_svg_path(&self, window: &Window, bounds: Bounds<Pixels>) -> SharedString {
-        let tile = self.painted_tile(window, bounds);
+        self.svg_path(self.painted_tile(window, bounds))
+    }
+
+    pub(super) fn svg_path(&self, tile: AtlasTile) -> SharedString {
         self.atlas.svg_paths.lock().unwrap()[&tile.tile_id].clone()
     }
 
