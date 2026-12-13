@@ -14,8 +14,8 @@ use core_victorhqc_com::{
 };
 use gpui_apple::AppleTextSystem;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, Pixels, Role, ScrollDelta,
-    TestAppContext, Window,
+    AnyWindowHandle, AppContext, AtlasTile, ClipboardItem, HeadlessAppContext, Pixels, Role,
+    ScrollDelta, TestAppContext, Window,
     base::{Root, test_support::texts},
     component::{ActiveTheme, IconName, IconNamed, Theme, ThemeMode},
     point, px, size,
@@ -226,6 +226,215 @@ async fn only_photo(db_url: &str) -> (String, String, String) {
 }
 
 #[gpui_kit::test]
+async fn suggest_an_existing_tag(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "INSERT INTO tags (id, name, created_at, updated_at, deleted) VALUES
+         ('film', 'film', 0, 0, FALSE), ('flowers', 'flowers', 0, 0, FALSE),
+         ('fallen', 'fallen', 0, 0, TRUE), ('travel', 'travel', 0, 0, FALSE)",
+    );
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("new-photo", cx);
+        window.click("photo-upload-tags", cx);
+        window.input("FL", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find("tag-option-film")
+                .is_some_and(|item| item.visible())
+        );
+        assert!(window.try_find("tag-option-fallen").is_none());
+        assert!(window.try_find("tag-option-travel").is_none());
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_draft_tags(window, &["film"]);
+        assert!(window.find("remove-tag-film").visible());
+        assert_eq!(window.find("photo-upload-tags").value(), Some(""));
+        window.input("fl", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("tag-option-film").is_none());
+        window.click("tag-option-flowers", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_draft_tags(window, &["film", "flowers"]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn create_a_tag_without_submitting_the_form(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    let mut version = catalog.observe_data_version();
+    let before = version();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("new-photo", cx);
+        window.click("photo-upload-tags", cx);
+        window.input(" Film ", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("photo-upload-tags").value(), Some(""));
+        assert_eq!(window.find("catalog-tag").value(), Some("film"));
+        assert!(window.try_find("photo-error").is_none());
+        window.click("cancel-upload", cx);
+        window.click("new-photo", cx);
+        assert!(window.try_find("catalog-tag").is_none());
+    })
+    .unwrap();
+    assert_eq!(version(), before);
+}
+
+#[gpui_kit::test]
+async fn paste_and_remove_multiple_tags(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("new-photo", cx);
+        window.click("photo-upload-tags", cx);
+        window.input("film", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            " Film, mexico, , MEXICO, street ".into(),
+        ));
+        window.press("cmd-v", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_draft_tags(window, &["film", "mexico", "street"]);
+        assert_eq!(
+            window.find("remove-tag-street").label(),
+            Some("Remove street")
+        );
+        window.click("remove-tag-street", cx);
+        assert_draft_tags(window, &["film", "mexico"]);
+        window.press("backspace", cx);
+        assert_draft_tags(window, &["film"]);
+        window.click("remove-tag-film", cx);
+        assert_draft_tags(window, &[]);
+        window.input("again", cx);
+        assert_eq!(window.find("photo-upload-tags").value(), Some("again"));
+    })
+    .unwrap();
+}
+
+fn assert_draft_tags(window: &Window, expected: &[&str]) {
+    let tags = window.find_all("catalog-tag");
+    assert_eq!(
+        tags.iter()
+            .map(|tag| tag.value().unwrap())
+            .collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[gpui_kit::test]
+async fn selected_tags_stay_below_the_input_without_shifting_the_form(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "new-photo");
+    cx.update_window(handle, |_, window, cx| {
+        window.click("photo-upload-tags", cx);
+        let positions = |window: &Window| {
+            ["photo-upload-tags", "photo-upload-recipe", "cancel-upload"]
+                .map(|id| window.find(id).bounds().top())
+        };
+        let empty = positions(window);
+        for tag in ["japan", "portfolio"] {
+            window.input(tag, cx);
+            window.press("enter", cx);
+            assert_eq!(positions(window), empty);
+            let input = window.find("photo-upload-tags").bounds();
+            let remove = window.find(format!("remove-tag-{tag}")).bounds();
+            assert!(remove.top() >= input.bottom() + px(8.));
+            assert!(remove.bottom() < window.find("photo-upload-recipe").bounds().top());
+        }
+        window.click("remove-tag-japan", cx);
+        window.click("remove-tag-portfolio", cx);
+        assert_eq!(positions(window), empty);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn paste_and_remove_multiple_tags_in_a_narrow_window(cx: &mut TestAppContext) {
+    const LONG: &str = "blackandwhitephotographyinthecanadianrockiesinwinteronmediumformatfilm";
+    let catalog = Catalog::new();
+    catalog
+        .seed("INSERT INTO tags (id, name, created_at, updated_at) VALUES ('film', 'film', 0, 0)");
+    let handle = open_photos_in(&catalog.db_url, "es-MX", cx).await;
+    cx.simulate_window_resize(handle, size(px(620.), px(620.)));
+    click(handle, cx, "new-photo");
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        cx.update_window(handle, |_, window, cx| {
+            Theme::change(mode, Some(window), cx);
+            window.render_frame(cx);
+            window.click("photo-upload-tags", cx);
+            window.input("flm", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+            window
+                .try_find("tag-option-film")
+                .is_some_and(|item| item.visible())
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            window.press("down", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(format!("mexico,{LONG}")));
+            window.press("cmd-v", cx);
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let input = window.find("photo-upload-tags");
+            assert_eq!(input.label(), Some("Etiquetas"));
+            assert_eq!(window.find("remove-tag-film").label(), Some("Quitar film"));
+            assert_draft_tags(window, &["film", "mexico", LONG]);
+            let tags = window.find_all("catalog-tag");
+            let long = tags[2].bounds();
+            assert!(long.top() > tags[0].bounds().bottom());
+            assert!(tags[0].bounds().top() >= input.bounds().bottom() + px(8.));
+            assert!(long.bottom() < window.find("photo-upload-recipe").bounds().top());
+            let remove = window.find(format!("remove-tag-{LONG}")).bounds();
+            assert!(remove.left() >= long.right() && remove.right() <= input.bounds().right());
+            window.press("backspace", cx);
+            window.click("remove-tag-mexico", cx);
+            window.click("remove-tag-film", cx);
+            assert_draft_tags(window, &[]);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 async fn change_appearance_during_a_draft_upload(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
     catalog.seed_legacy_photo();
@@ -249,11 +458,48 @@ async fn change_appearance_during_a_draft_upload(cx: &mut TestAppContext) {
 
     appearance::check_both_appearances(handle, cx, |window, _| {
         assert!(focus.is_focused(window));
-        for (id, value) in fields {
-            assert_eq!(window.find(id).value(), Some(value));
-        }
+        assert_eq!(
+            window.find("photo-upload-title").value(),
+            Some("A new photo")
+        );
+        assert_draft_tags(window, &["film", "travel"]);
+        assert_eq!(window.find("photo-upload-tags").value(), Some(""));
+        assert_eq!(window.find("photo-upload-recipe").value(), Some("Classic"));
     });
     assert_eq!(catalog.only_photo(), before);
+}
+
+#[gpui_kit::test]
+async fn photo_draft_fields_show_the_full_focus_ring(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    click(handle, cx, "new-photo");
+    for width in [1032., 620.] {
+        cx.simulate_window_resize(handle, size(px(width), px(620.)));
+        cx.update_window(handle, |_, window, cx| {
+            for id in [
+                "photo-upload-title",
+                "photo-upload-tags",
+                "photo-upload-recipe",
+            ] {
+                window.click(id, cx);
+                let ring = window
+                    .find(id)
+                    .bounds()
+                    .extend(gpui_kit::Edges::all(px(3.)))
+                    .scale(window.scale_factor());
+                let visible = window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.bounds == ring)
+                    .map(|quad| ring.intersect(&quad.content_mask.bounds))
+                    .reduce(|a, b| a.union(&b))
+                    .expect("focused field should paint a ring outside its border");
+                assert_eq!(visible, ring, "{id}");
+            }
+        })
+        .unwrap();
+    }
 }
 
 #[gpui_kit::test]
@@ -1141,6 +1387,65 @@ async fn open_refocus_and_close_search_with_the_icon(cx: &mut TestAppContext) {
             );
             window.click("toggle-photo-search", cx);
             assert!(window.try_find("photo-search").is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn back_from_a_new_photo_returns_to_the_filtered_list(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-f", cx);
+        window.input("old", cx);
+        window.click("new-photo", cx);
+        window.input("Discard this draft", cx);
+        let back = window
+            .within("title-bar")
+            .try_find("back-to-photos")
+            .expect("New photo should offer Back to photos");
+        assert_eq!(back.label(), Some("Back to photos"));
+        window.click("choose-photo-source", cx);
+        assert_eq!(window.find("back-to-photos").disabled(), Some(true));
+    })
+    .unwrap();
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("back-to-photos", cx);
+        assert!(window.try_find("back-to-photos").is_none());
+        assert_eq!(window.find("photo-search").value(), Some("old"));
+        window.click("new-photo", cx);
+        assert_eq!(window.find("photo-upload-title").value(), Some(""));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn cmd_n_opens_a_new_photo_only_from_the_photos_list(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = open_catalog(&catalog.db_url, "en", cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-n", cx);
+        assert!(window.try_find("photo-upload-title").is_none());
+        click_destination(window, "Photos", cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "new-photo").await;
+    cx.update_window(handle, |_, window, cx| {
+        for search in [false, true] {
+            if search {
+                window.press("cmd-f", cx);
+                window.input("film", cx);
+            }
+            window.press("cmd-n", cx);
+            assert!(window.try_find("photo-upload-title").is_some());
+            window.input("Draft", cx);
+            window.press("cmd-n", cx);
+            assert_eq!(window.find("photo-upload-title").value(), Some("Draft"));
+            window.click("cancel-upload", cx);
+            assert!(window.find("new-photo").visible());
         }
     })
     .unwrap();
@@ -3501,6 +3806,75 @@ async fn check_replacement_before_transfer_when_another_landing_landscape_remain
             ("photo-2", "second.jpg", Orientation::Landscape),
         ]
     );
+}
+
+#[gpui_kit::test]
+async fn upload_the_selected_set(cx: &mut TestAppContext) {
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let home = env::current_dir().unwrap();
+        let handle = open_photos(&db_url, cx).await;
+        click(handle, cx, "new-photo");
+        choose_source(handle, cx, home.join("new.jpg")).await;
+        cx.update_window(handle, |_, window, cx| {
+            window.click("photo-upload-title", cx);
+            window.input("Mexico City", cx);
+            window.click("photo-upload-tags", cx);
+            window.input("flm", cx);
+        })
+        .unwrap();
+        wait_for(handle, cx, "tag-option-film").await;
+        click(handle, cx, "tag-option-film");
+        cx.update_window(handle, |_, window, cx| {
+            window.click("photo-upload-tags", cx);
+            window.input("Mexico", cx);
+            window.press("enter", cx);
+            window.input("street", cx);
+            window.press("enter", cx);
+            window.click("remove-tag-street", cx);
+            assert_draft_tags(window, &["film", "mexico"]);
+            assert_ne!(window.find("transfer-photo").disabled(), Some(true));
+            window.click("transfer-photo", cx);
+        })
+        .unwrap();
+        wait_for(handle, cx, "replace-photo").await;
+        let (id, _, _) = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(only_photo(&db_url));
+        let read_tags = || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut conn = SqliteConnection::connect(&db_url).await.unwrap();
+                sqlx::query_scalar::<_, String>(
+                    "SELECT t.name FROM tags t JOIN photo_tags pt ON pt.tag_id = t.id
+                     WHERE pt.photo_id = ? ORDER BY t.name",
+                )
+                .bind(&id)
+                .fetch_all(&mut conn)
+                .await
+                .unwrap()
+            })
+        };
+        assert_eq!(read_tags(), ["film", "mexico"]);
+        click(handle, cx, "replace-photo");
+        choose_source(handle, cx, home.join("replacement.jpg")).await;
+        click(handle, cx, "transfer-photo");
+        wait_for(handle, cx, "replace-photo").await;
+        assert_eq!(read_tags(), ["film", "mexico"]);
+        return;
+    }
+
+    let catalog = Catalog::new();
+    catalog
+        .seed("INSERT INTO tags (id, name, created_at, updated_at) VALUES ('film', 'film', 0, 0)");
+    let home = catalog.dir.path();
+    fixture_exiftool(home);
+    source_jpeg(home, "new.jpg", (12, 8));
+    source_jpeg(home, "replacement.jpg", (16, 9));
+    let requests = run_with_storage(&catalog, "upload_the_selected_set", "new", |_| None);
+    assert_eq!(
+        requests.iter().filter(|r| r.method == "PUT").count(),
+        2 * VARIANTS.len()
+    );
+    assert_eq!(catalog.only_photo().2, "replacement.jpg");
 }
 
 const PARITY_TEST: &str = "measurements_remain_available_after_upload";

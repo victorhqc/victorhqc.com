@@ -1,8 +1,10 @@
 mod icons;
 mod tag;
+mod tag_input;
 
 pub(crate) use icons::DesktopIcon;
 pub(crate) use tag::compact_tag;
+pub(crate) use tag_input::TagInput;
 
 use gpui_kit::{Context, PromptButton, PromptLevel, Window};
 use rust_i18n::t;
@@ -31,6 +33,7 @@ pub(crate) fn confirm_empty_homepage<V: 'static>(
         ],
         cx,
     );
+
     cx.spawn_in(window, async move |view, cx| {
         let confirmed = matches!(answer.await, Ok(0));
         let _ = view.update_in(cx, |view, window, cx| {

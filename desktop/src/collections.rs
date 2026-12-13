@@ -41,6 +41,7 @@ gpui_kit::actions!(
         CancelCollection,
         SaveCollection,
         ToggleSidebar,
+        NewPhoto,
         FindPhotos,
         ClosePhotoSearch
     ]
@@ -55,6 +56,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CancelCollection, Some(FORM_CONTEXT)),
         KeyBinding::new("cmd-s", SaveCollection, Some("EditCollection")),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-n", NewPhoto, Some(PHOTO_LIST_CONTEXT)),
         KeyBinding::new("cmd-f", FindPhotos, Some(PHOTO_LIST_CONTEXT)),
         KeyBinding::new("escape", ClosePhotoSearch, Some(PHOTO_LIST_CONTEXT)),
     ]);
@@ -841,7 +843,6 @@ impl CatalogView {
             .photos
             .as_ref()
             .filter(|_| self.destination == Destination::Photos);
-        let detail = photos.filter(|photos| photos.read(cx).is_detail());
         let controls = h_flex()
             .pl(px(80.))
             .pr_1()
@@ -852,20 +853,7 @@ impl CatalogView {
             .border_r_1()
             .border_color(cx.theme().sidebar_border)
             .child(toggle)
-            .when_some(detail.cloned(), |controls, photos| {
-                let back = self.text("back_to_photos");
-                controls.child(
-                    Button::new("back-to-photos")
-                        .ghost()
-                        .small()
-                        .icon(DesktopIcon::ArrowLeft)
-                        .accessibility_label(back.clone())
-                        .tooltip(back)
-                        .on_click(move |_, _, cx| {
-                            photos.update(cx, |view, cx| view.back_to_list(cx))
-                        }),
-                )
-            });
+            .children(photos.and_then(|photos| crate::photos::PhotosView::back_button(photos, cx)));
         TitleBar::new()
             .pl_0()
             .child(
@@ -948,7 +936,11 @@ impl Render for CatalogView {
             .track_focus(&self.focus)
             .when_some(self.photo_list(cx).cloned(), |this, photos| {
                 let find = photos.clone();
+                let new_photo = photos.clone();
                 this.key_context(PHOTO_LIST_CONTEXT)
+                    .on_action(move |_: &NewPhoto, window, cx| {
+                        new_photo.update(cx, |view, cx| view.new_photo(window, cx))
+                    })
                     .on_action(move |_: &FindPhotos, window, cx| {
                         find.update(cx, |view, cx| view.focus_search(window, cx))
                     })
