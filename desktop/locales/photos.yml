@@ -111,8 +111,11 @@ transfer_photo:
   en: Upload to S3
   es-MX: Subir a S3
 upload_tags:
-  en: Tags (comma-separated, optional)
-  es-MX: Etiquetas (separadas por comas, opcionales)
+  en: Tags
+  es-MX: Etiquetas
+remove_tag:
+  en: "Remove %{tag}"
+  es-MX: "Quitar %{tag}"
 upload_recipe_name:
   en: Name for a new Fujifilm recipe (if needed)
   es-MX: Nombre para una receta nueva de Fujifilm (si se necesita)
