@@ -32,6 +32,12 @@ reload_photo:
 back_to_photos:
   en: Back to photos
   es-MX: Volver a las fotos
+copy_photo_id:
+  en: Copy photo ID
+  es-MX: Copiar ID de la foto
+not_in_collection:
+  en: Not in any collection
+  es-MX: No está en ninguna colección
 inspect_failed:
   en: Could not read the photo from the local catalog.
   es-MX: No se pudo leer la foto del catálogo local.

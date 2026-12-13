@@ -205,8 +205,13 @@ and tag edits leave it unchanged. Replacing the image reuses the preview only
 if the SM bytes are identical. Older photos need no backfill: their cached
 previews are separate from digest-verified previews after the first replacement.
 
-Select a photo to see its uncropped preview and the expected JPEG and WebP variants.
-Hover over the short ID to see the full UUID. **Not recorded** means the catalog
+Select a photo to see its uncropped preview, tags, matching collection titles,
+and expected JPEG and WebP variants. Hover over the short ID to see the full
+UUID or click it to copy the full value. **Not in any collection** appears on
+the card and detail when none of the photo's active tags matches a collection's
+source tag, even if the photo has other tags.
+
+**Not recorded** means the catalog
 has no measurements for that variant. To record them, choose **Replace photo**
 and upload the original JPEG again. The ID stays the same. Measurements come
 from SQLite even when the preview is unavailable. Use the Back arrow next to

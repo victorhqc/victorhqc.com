@@ -332,7 +332,14 @@ impl CatalogView {
                 view.saving = false;
                 let saved = matches!(&result, Ok(_) | Err(CollectionError::List { .. }));
                 match result {
-                    Ok(collections) => view.collections = collections,
+                    Ok(collections) => {
+                        if let Some(photos) = &view.photos {
+                            photos.update(cx, |photos, cx| {
+                                photos.refresh_memberships(&collections, cx)
+                            });
+                        }
+                        view.collections = collections;
+                    }
                     Err(error) => view.error = Some(view.save_error(error)),
                 }
                 if saved && append {
@@ -597,21 +604,29 @@ impl CatalogView {
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let photo_heading = self
+            .photos
+            .as_ref()
+            .filter(|_| self.destination == Destination::Photos)
+            .and_then(|photos| photos.read(cx).detail_heading(cx));
         v_flex()
             .flex_1()
             .h_full()
             .min_w_0()
             .gap_4()
             .p_5()
-            .child(
-                Label::new(self.text(match self.destination {
-                    Destination::Collections => "app_title",
-                    Destination::Photos => "photos",
-                }))
-                .id("heading")
-                .text_2xl()
-                .font_semibold(),
-            )
+            .map(|content| match photo_heading {
+                Some(heading) => content.child(heading),
+                None => content.child(
+                    Label::new(self.text(match self.destination {
+                        Destination::Collections => "app_title",
+                        Destination::Photos => "photos",
+                    }))
+                    .id("heading")
+                    .text_2xl()
+                    .font_semibold(),
+                ),
+            })
             .map(|content| match self.destination {
                 Destination::Photos => content.children(self.photos.clone()),
                 Destination::Collections => content

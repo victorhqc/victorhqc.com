@@ -4,7 +4,7 @@ mod capture;
 use gpui_kit::{
     AppContext, AtlasKey, AtlasTile, Bounds, Context, DevicePixels, HeadlessAppContext,
     HeadlessAtlas, Hsla, IntoElement, NoopTextSystem, ParentElement, Pixels, PlatformAtlas,
-    PlatformTextSystem, Render, Size, Styled, TileId, Window,
+    PlatformTextSystem, Render, SharedString, Size, Styled, TileId, Window,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
@@ -101,6 +101,11 @@ impl SceneRecorder {
         .unwrap()
     }
 
+    pub(super) fn painted_svg_path(&self, window: &Window, bounds: Bounds<Pixels>) -> SharedString {
+        let tile = self.painted_tile(window, bounds);
+        self.atlas.svg_paths.lock().unwrap()[&tile.tile_id].clone()
+    }
+
     pub(super) fn painted_tile(&self, window: &Window, bounds: Bounds<Pixels>) -> AtlasTile {
         let bounds = bounds.scale(window.scale_factor());
         let sprites = self.capture.sprites(window);
@@ -110,8 +115,8 @@ impl SceneRecorder {
                 && sprite.content_mask.bounds.contains(&center)
                 && sprite.color.a > 0.
         });
-        let icon = matches.next().expect("button must paint an icon");
-        assert!(matches.next().is_none(), "button painted multiple icons");
+        let icon = matches.next().expect("expected a painted icon");
+        assert!(matches.next().is_none(), "found multiple painted icons");
         icon.tile
     }
 
@@ -151,6 +156,7 @@ fn relative_luminance(color: Hsla) -> f32 {
 #[derive(Default)]
 struct RecordingAtlas {
     atlas: HeadlessAtlas,
+    svg_paths: Mutex<BTreeMap<TileId, SharedString>>,
     image_centers: Mutex<BTreeMap<TileId, Rgba<u8>>>,
 }
 
@@ -160,6 +166,10 @@ impl PlatformAtlas for RecordingAtlas {
         key: AtlasKey,
         build: &mut dyn FnMut() -> gpui_kit::Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
     ) -> gpui_kit::Result<Option<AtlasTile>> {
+        let svg_path = match &key {
+            AtlasKey::Svg(params) => Some(params.path.clone()),
+            _ => None,
+        };
         let is_image = matches!(key, AtlasKey::Image(_));
         let mut color = None;
         let tile = self.atlas.get_or_insert_with(key, &mut || {
@@ -171,6 +181,9 @@ impl PlatformAtlas for RecordingAtlas {
             }
             Ok(pixels)
         })?;
+        if let (Some(tile), Some(path)) = (tile, svg_path) {
+            self.svg_paths.lock().unwrap().insert(tile.tile_id, path);
+        }
         if let (Some(tile), Some(color)) = (tile, color) {
             self.image_centers
                 .lock()

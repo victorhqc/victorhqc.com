@@ -1,6 +1,7 @@
 mod card;
 mod grid;
 mod heading;
+mod membership;
 mod variants;
 
 use crate::{app::run_in_background, components::DesktopIcon, thumbnails::Thumbnails};
@@ -8,7 +9,7 @@ use card::PhotoCard;
 use core_victorhqc_com::{
     aws::{S3, image_size::ImageVariant},
     db::get_pool,
-    models::photo::Photo,
+    models::{collection::Collection, photo::Photo, tag::Tag},
     photo::{
         PreparedPhoto,
         catalog::{CatalogVariant, inspect_variants},
@@ -41,6 +42,7 @@ use gpui_kit::{
     px,
 };
 use grid::PhotoGrid;
+use membership::Membership;
 use rust_i18n::t;
 use std::{path::PathBuf, rc::Rc, sync::Arc};
 
@@ -54,14 +56,25 @@ enum Page {
 
 struct PhotoDetail {
     photo: Photo,
+    membership: Membership,
     variants: Vec<CatalogVariant>,
 }
 
 impl PhotoDetail {
     async fn load(conn: &mut SqliteConnection, id: &str) -> gpui_kit::Result<Self> {
         let photo = Photo::find_by_id(conn, id).await?;
+        let tags = Tag::find_by_photo_ids(conn, &vec![photo.id.clone()])
+            .await?
+            .into_iter()
+            .map(|(_, tag)| tag.name)
+            .collect();
+        let membership = Membership::new(tags, &Collection::list(conn).await?);
         let variants = inspect_variants(conn, &photo).await?;
-        Ok(Self { photo, variants })
+        Ok(Self {
+            photo,
+            membership,
+            variants,
+        })
     }
 
     fn sm_digest(&self) -> Option<&[u8]> {
@@ -207,6 +220,27 @@ impl PhotosView {
         matches!(self.page, Page::Detail(_))
     }
 
+    pub(crate) fn detail_heading(&self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let Page::Detail(Ok(detail)) = &self.page else {
+            return None;
+        };
+        Some(
+            v_flex()
+                .gap_1()
+                .min_w_0()
+                .child(heading::photo_heading(
+                    &detail.photo,
+                    self.text("copy_photo_id"),
+                ))
+                .child(
+                    Label::new(detail.photo.filename.clone())
+                        .id("photo-filename")
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
+    }
+
     pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.page = Page::List;
         cx.notify();
@@ -254,6 +288,20 @@ impl PhotosView {
         self.photos = photos.into();
     }
 
+    pub(crate) fn refresh_memberships(
+        &mut self,
+        collections: &[Collection],
+        cx: &mut Context<Self>,
+    ) {
+        for card in Arc::make_mut(&mut self.photos) {
+            card.membership.refresh(collections);
+        }
+        if let Page::Detail(Ok(detail)) = &mut self.page {
+            detail.membership.refresh(collections);
+        }
+        cx.notify();
+    }
+
     fn text(&self, key: &str) -> SharedString {
         t!(key, locale = self.locale).into_owned().into()
     }
@@ -271,9 +319,10 @@ impl PhotosView {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.page = Page::Detail(match result {
                     Ok(detail) => {
-                        if let Some(index) = view.invalidate_changed_preview(&detail, window, cx) {
+                        if let Some(index) = view.invalidate_changed_card(&detail, window, cx) {
                             let card = &mut Arc::make_mut(&mut view.photos)[index];
                             card.photo = detail.photo.clone();
+                            card.membership = detail.membership.clone();
                             card.sm_digest = detail.sm_digest().map(<[u8]>::to_vec);
                         }
                         Ok(detail)
@@ -458,7 +507,7 @@ impl PhotosView {
         }
     }
 
-    fn invalidate_changed_preview(
+    fn invalidate_changed_card(
         &self,
         detail: &PhotoDetail,
         window: &mut Window,
@@ -469,11 +518,12 @@ impl PhotosView {
             .iter()
             .enumerate()
             .find(|(_, card)| card.photo.id == detail.photo.id)?;
-        if old.sm_digest.as_deref() == detail.sm_digest() {
+        if old.sm_digest.as_deref() != detail.sm_digest() {
+            self.thumbnails
+                .invalidate(&old.photo, old.sm_digest.as_deref(), window, cx);
+        } else if old.membership == detail.membership {
             return None;
         }
-        self.thumbnails
-            .invalidate(&old.photo, old.sm_digest.as_deref(), window, cx);
         Some(index)
     }
 
@@ -485,7 +535,7 @@ impl PhotosView {
             let _ = view.update_in(cx, |view, window, cx| {
                 view.page = Page::Detail(match result {
                     Ok((photos, detail)) => {
-                        view.invalidate_changed_preview(&detail, window, cx);
+                        view.invalidate_changed_card(&detail, window, cx);
                         view.set_photos(photos);
                         Ok(detail)
                     }
@@ -547,7 +597,9 @@ impl PhotosView {
                 DraftTarget::New { title, tags } => this
                     .child(field("photo-upload-title", "title", title))
                     .child(field("photo-upload-tags", "upload_tags", tags)),
-                DraftTarget::Replace(photo) => this.child(heading::photo_heading(photo)),
+                DraftTarget::Replace(photo) => {
+                    this.child(heading::photo_heading(photo, self.text("copy_photo_id")))
+                }
             })
             .child(field(
                 "photo-upload-recipe",
@@ -654,6 +706,7 @@ impl PhotosView {
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let photos = self.photos.clone();
+        let warning = self.text("not_in_collection");
         let thumbnails = self.thumbnails.clone();
         let view = cx.weak_entity();
         v_flex()
@@ -685,7 +738,7 @@ impl PhotosView {
                         window,
                         cx,
                     );
-                    card.render(preview, cx, move |_, window, cx| {
+                    card.render(preview, &warning, cx, move |_, window, cx| {
                         let _ = view.update(cx, |view, cx| {
                             view.inspect(selected.clone(), window, cx);
                         });
@@ -731,19 +784,24 @@ impl PhotosView {
                 .h(px(240.))
                 .children(preview.reload),
         )
+        .children(detail.membership.tag_row(cx))
+        .map(|page| {
+            if detail.membership.uncategorized() {
+                page.child(membership::warning(self.text("not_in_collection"), cx))
+            } else {
+                page.child(
+                    detail
+                        .membership
+                        .collection_row(self.text("collections"), cx),
+                )
+            }
+        })
         .child(self.render_measurements(detail, cx))
     }
 
     fn render_measurements(&self, detail: &PhotoDetail, cx: &App) -> impl IntoElement {
-        let photo = &detail.photo;
         v_flex()
             .gap_3()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(heading::photo_heading(photo))
-                    .child(Label::new(photo.filename.clone()).italic()),
-            )
             .when(
                 detail.variants.iter().any(|v| v.measurements.is_none()),
                 |section| {

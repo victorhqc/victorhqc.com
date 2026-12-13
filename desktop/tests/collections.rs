@@ -175,6 +175,57 @@ fn assert_source_tag_pill(
 }
 
 #[gpui_kit::test]
+async fn recognize_an_uncategorized_photo_after_creating_a_matching_collection(
+    cx: &mut TestAppContext,
+) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('trip', 'Trip', 'trip.jpg', 'JPEG', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('attached', 'tag-travel', 'trip')",
+    );
+    let handle = catalog.open("en", cx).await;
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, window, cx| window.click(id, cx))
+            .unwrap();
+    };
+    let wait =
+        |id: &'static str| move |window: &mut Window, _: &mut App| window.try_find(id).is_some();
+    click(cx, "0-1");
+    cx.wait_for(handle, Duration::from_secs(10), wait("photo-trip"))
+        .await;
+    click(cx, "photo-trip");
+    cx.wait_for(handle, Duration::from_secs(10), wait("photo-title"))
+        .await;
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.find("collection-warning").visible());
+    })
+    .unwrap();
+    click(cx, "0-0");
+    click(cx, "add-collection");
+    fill_collection_draft(handle, cx).await;
+    click(cx, "create-collection");
+    cx.wait_for(
+        handle,
+        Duration::from_secs(10),
+        wait("collection-travel-photos"),
+    )
+    .await;
+    click(cx, "0-1");
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("collection-warning").is_none());
+        assert_eq!(
+            window.find("photo-collection").value(),
+            Some("Travel Photos")
+        );
+        window.click("back-to-photos", cx);
+        assert!(window.find("photo-trip").visible());
+        assert!(window.try_find("collection-warning").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 async fn change_appearance_during_a_draft_collection(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
     let before = catalog.snapshot();

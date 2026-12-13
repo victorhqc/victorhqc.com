@@ -1,16 +1,15 @@
-use crate::{components::compact_tag, thumbnails::Preview};
+use super::membership::{self, Membership};
+use crate::thumbnails::Preview;
 use core_victorhqc_com::{
-    models::{photo::Photo, tag::Tag},
+    models::{collection::Collection, photo::Photo, tag::Tag},
     sqlx::SqliteConnection,
 };
 use gpui_kit::{
     App, ClickEvent, Div, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, Window,
     base::StyledExt,
-    component::{ActiveTheme, button::Button, h_flex, label::Label, tooltip::Tooltip, v_flex},
-    div,
-    prelude::FluentBuilder,
-    px,
+    component::{ActiveTheme, button::Button, label::Label, tooltip::Tooltip, v_flex},
+    div, px,
 };
 use std::collections::HashMap;
 
@@ -18,7 +17,7 @@ use std::collections::HashMap;
 pub(super) struct PhotoCard {
     pub(super) photo: Photo,
     pub(super) sm_digest: Option<Vec<u8>>,
-    tags: Vec<String>,
+    pub(super) membership: Membership,
 }
 
 impl PhotoCard {
@@ -26,6 +25,7 @@ impl PhotoCard {
 
     pub(super) async fn load(conn: &mut SqliteConnection) -> gpui_kit::Result<Vec<Self>> {
         let photos = Photo::find_all(conn, None).await?;
+        let collections = Collection::list(conn).await?;
         let mut digests = Photo::sm_jpeg_digests(conn).await?;
         let mut tags_by_photo: HashMap<String, Vec<String>> = HashMap::new();
         for photos in photos.chunks(500) {
@@ -38,13 +38,11 @@ impl PhotoCard {
             .into_iter()
             .rev()
             .map(|photo| {
-                let mut tags = tags_by_photo.remove(&photo.id).unwrap_or_default();
-                tags.sort_unstable();
-                tags.dedup();
+                let tags = tags_by_photo.remove(&photo.id).unwrap_or_default();
                 Self {
                     sm_digest: digests.remove(&photo.id),
                     photo,
-                    tags,
+                    membership: Membership::new(tags, &collections),
                 }
             })
             .collect())
@@ -53,16 +51,22 @@ impl PhotoCard {
     pub(super) fn render(
         &self,
         preview: Preview,
+        warning: &SharedString,
         cx: &App,
         open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Div {
+        let warning = self.membership.uncategorized().then_some(warning);
+        let label = match warning {
+            Some(message) => format!("{}, {message}", self.photo.title),
+            None => self.photo.title.clone(),
+        };
         let button = Button::new(format!("photo-{}", self.photo.id))
             .outline()
             .w_full()
             .h_auto()
             .rounded_lg()
             .p_2()
-            .accessibility_label(self.photo.title.clone())
+            .accessibility_label(label)
             .on_click(open)
             .child(
                 v_flex()
@@ -70,7 +74,8 @@ impl PhotoCard {
                     .min_w_0()
                     .gap_2()
                     .child(preview.frame.h(px(144.)))
-                    .child(self.render_metadata(cx)),
+                    .child(self.render_metadata(cx))
+                    .children(warning.map(|message| membership::warning(message.clone(), cx))),
             );
         div()
             .relative()
@@ -110,12 +115,6 @@ impl PhotoCard {
                     )
                     .tooltip(move |window, cx| Tooltip::new(filename.clone()).build(window, cx)),
             )
-            .when(!self.tags.is_empty(), |details| {
-                details.child(h_flex().w_full().flex_wrap().gap_1().children(
-                    self.tags.iter().enumerate().map(|(index, tag)| {
-                        div().id(index).max_w_full().child(compact_tag(tag, cx))
-                    }),
-                ))
-            })
+            .children(self.membership.tag_row(cx))
     }
 }
