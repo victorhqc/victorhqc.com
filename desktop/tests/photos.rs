@@ -8,6 +8,7 @@ mod scene;
 use core_victorhqc_com::{
     aws::image_size::{ImageSize, ImageType},
     db::migrate,
+    models::collection::Collection,
     photo::prepare_photo,
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
 };
@@ -16,7 +17,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, Pixels, ScrollDelta,
     TestAppContext, Window,
     base::{Root, test_support::texts},
-    component::{ActiveTheme, Theme, ThemeMode},
+    component::{ActiveTheme, IconName, IconNamed, Theme, ThemeMode},
     point, px, size,
     test::{TestAppContextExt, TestWindowExt},
 };
@@ -371,7 +372,7 @@ async fn toggle_the_sidebar_without_leaving_the_current_view(cx: &mut TestAppCon
         let back = window.within("title-bar").find("back-to-photos").bounds();
         let title = window.within("title-bar").find("window-title").bounds();
         assert!(toggle.right() <= back.left() && back.right() < title.left());
-        assert_eq!(title.left(), window.find("heading").bounds().left());
+        assert_eq!(title.left(), window.find("photo-title").bounds().left());
         window.press("cmd-b", cx);
         assert_sidebar_toggle(window, "Open sidebar");
         assert!(window.try_find("0-1").is_none());
@@ -525,56 +526,65 @@ fn wait_for_recorded(
     });
 }
 
-#[test]
-fn recognize_the_same_tag_across_views() {
+fn catalog_with_shared_film_tag() -> Catalog {
     let catalog = Catalog::new();
     catalog.seed_tagged_and_untagged_photos();
     catalog.seed("UPDATE collections SET source_tag = 'film' WHERE slug = 'street'");
+    catalog
+}
+
+fn check_compact_film_tag(
+    recorder: &SceneRecorder,
+    container: &'static str,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        Theme::change(mode, Some(window), cx);
+        window.render_frame(cx);
+        let row = window.within(container);
+        let tags = row.find_all("catalog-tag");
+        let film = tags.iter().find(|tag| tag.value() == Some("film")).unwrap();
+        assert!(film.visible());
+        let scale = window.scale_factor();
+        let frame = film
+            .bounds()
+            .extend(gpui_kit::Edges {
+                left: px(7.),
+                right: px(7.),
+                top: px(3.),
+                bottom: px(3.),
+            })
+            .scale(scale);
+        let quads = window.painted_quads();
+        let border = quads
+            .iter()
+            .find(|quad| quad.bounds == frame && quad.border_widths.top == px(1.).scale(scale))
+            .expect("expected a compact border around film");
+        assert_eq!(
+            border.corner_radii,
+            gpui_kit::Corners::all(px(4.).scale(scale))
+        );
+        assert_eq!(border.border_color, cx.theme().foreground.opacity(0.15));
+        let ratio = recorder.minimum_text_contrast(window, film.bounds());
+        assert!(
+            ratio >= 4.5,
+            "film contrast {ratio}:1 in {container} ({mode:?})"
+        );
+    }
+}
+
+#[test]
+fn recognize_the_same_tag_across_views() {
+    let catalog = catalog_with_shared_film_tag();
     let recorder = SceneRecorder::default();
     let mut app = recorder.app_with_text_system(AppleTextSystem::new());
     let handle = open_recorded_photos(&catalog.db_url, &mut app);
 
     app.update_window(handle, |_, window, cx| {
-        let check_film = |container: &'static str, window: &mut Window, cx: &mut gpui_kit::App| {
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                Theme::change(mode, Some(window), cx);
-                window.render_frame(cx);
-                let row = window.within(container);
-                let tags = row.find_all("catalog-tag");
-                let film = tags.iter().find(|tag| tag.value() == Some("film")).unwrap();
-                assert!(film.visible());
-                let scale = window.scale_factor();
-                let frame = film
-                    .bounds()
-                    .extend(gpui_kit::Edges {
-                        left: px(7.),
-                        right: px(7.),
-                        top: px(3.),
-                        bottom: px(3.),
-                    })
-                    .scale(scale);
-                let quads = window.painted_quads();
-                let border = quads
-                    .iter()
-                    .find(|quad| {
-                        quad.bounds == frame && quad.border_widths.top == px(1.).scale(scale)
-                    })
-                    .expect("expected a compact border around film");
-                assert_eq!(
-                    border.corner_radii,
-                    gpui_kit::Corners::all(px(4.).scale(scale))
-                );
-                assert_eq!(border.border_color, cx.theme().foreground.opacity(0.15));
-                let ratio = recorder.minimum_text_contrast(window, film.bounds());
-                assert!(
-                    ratio >= 4.5,
-                    "film contrast {ratio}:1 in {container} ({mode:?})"
-                );
-            }
-        };
-        check_film("photo-tagged", window, cx);
+        check_compact_film_tag(&recorder, "photo-tagged", window, cx);
         click_destination(window, "Collections", cx);
-        check_film("row-street", window, cx);
+        check_compact_film_tag(&recorder, "row-street", window, cx);
     })
     .unwrap();
 }
@@ -871,14 +881,340 @@ fn resize_small_catalog(handle: AnyWindowHandle, cx: &mut TestAppContext, check:
     }
 }
 
-#[gpui_kit::test]
-async fn hover_the_short_photo_id_to_read_the_full_uuid(cx: &mut TestAppContext) {
-    const ID: &str = "88e8c3d4-218e-4379-8790-d5f2b9edea53";
+fn catalog_with_uncategorized_photos() -> Catalog {
     let catalog = Catalog::new();
-    catalog.seed_legacy_photo();
-    catalog.seed(&format!("UPDATE photos SET id = '{ID}'"));
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE collections SET source_tag = 'hidden' WHERE slug = 'film'");
+    catalog
+}
+
+#[gpui_kit::test]
+async fn recognize_an_uncategorized_photo_with_or_without_tags(cx: &mut TestAppContext) {
+    let catalog = catalog_with_uncategorized_photos();
+    for (locale, warning) in [
+        ("en", "Not in any collection"),
+        ("es-MX", "No está en ninguna colección"),
+    ] {
+        let handle = open_photos_in(&catalog.db_url, locale, cx).await;
+        for id in ["tagged", "untagged"] {
+            appearance::check_both_appearances(handle, cx, |window, _| {
+                let card = format!("photo-{id}");
+                let row = window.within(card.clone());
+                let message = row
+                    .try_find("collection-warning")
+                    .expect("missing card warning");
+                assert_eq!(message.value(), Some(warning));
+                assert!(message.visible());
+                assert!(window.find(card).label().unwrap().contains(warning));
+            });
+            open_photo(handle, cx, id).await;
+            appearance::check_both_appearances(handle, cx, |window, _| {
+                let message = window.find("collection-warning");
+                assert_eq!(message.value(), Some(warning));
+                assert!(message.visible());
+                assert!(window.try_find("photo-collection").is_none());
+            });
+            click(handle, cx, "back-to-photos");
+        }
+    }
+}
+
+#[test]
+fn recognize_an_uncategorized_photo_by_its_warning_icon() {
+    let catalog = catalog_with_uncategorized_photos();
+    let recorder = SceneRecorder::default();
+    let mut app = recorder.app_with_text_system(AppleTextSystem::new());
+    let handle = open_recorded_photos(&catalog.db_url, &mut app);
+    let check = |app: &mut HeadlessAppContext, container: &'static str| {
+        app.update_window(handle, |_, window, cx| {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, Some(window), cx);
+                window.render_frame(cx);
+                check_warning_appearance(&recorder, window, container);
+            }
+        })
+        .unwrap();
+    };
+    for card in ["photo-tagged", "photo-untagged"] {
+        check(&mut app, card);
+        click(handle, &mut app, card);
+        wait_for_recorded(&mut app, handle, "photo title", |window| {
+            window.try_find("photo-title").is_some()
+        });
+        check(&mut app, "photos-content");
+        click(handle, &mut app, "back-to-photos");
+    }
+}
+
+fn check_warning_appearance(
+    recorder: &SceneRecorder,
+    window: &mut Window,
+    container: &'static str,
+) {
+    let message = window.within(container).find("collection-warning");
+    assert_eq!(message.value(), Some("Not in any collection"));
+    let warning = message.bounds();
+    assert!(recorder.minimum_text_contrast(window, warning) >= 4.5);
+    let icon = gpui_kit::Bounds::new(
+        warning.origin - point(px(24.), px(0.)),
+        size(px(24.), warning.size.height),
+    );
+    assert_eq!(
+        recorder.painted_svg_path(window, icon),
+        IconName::TriangleAlert.path(),
+        "warning icon in {container}"
+    );
+}
+
+#[gpui_kit::test]
+async fn recognize_an_uncategorized_photo_when_a_source_tag_returns(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE tags SET deleted = TRUE WHERE name = 'film'");
     let handle = open_photos(&catalog.db_url, cx).await;
-    open_photo(handle, cx, ID).await;
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window
+                .within("photo-tagged")
+                .find("collection-warning")
+                .visible()
+        );
+    })
+    .unwrap();
+    catalog.seed("UPDATE tags SET deleted = FALSE WHERE name = 'film'");
+    open_photo(handle, cx, "tagged").await;
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find("collection-warning").is_none());
+        assert_eq!(window.find("photo-collection").value(), Some("Film"));
+    })
+    .unwrap();
+    click(handle, cx, "back-to-photos");
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window
+                .within("photo-tagged")
+                .try_find("collection-warning")
+                .is_none()
+        );
+        assert_photo_tags(window, "tagged", &["film", "travel"]);
+    })
+    .unwrap();
+}
+
+#[test]
+fn inspect_memberships_without_editing_shows_compact_tags_on_detail() {
+    let catalog = catalog_with_shared_film_tag();
+    let recorder = SceneRecorder::default();
+    let mut app = recorder.app_with_text_system(AppleTextSystem::new());
+    let handle = open_recorded_photos(&catalog.db_url, &mut app);
+    click(handle, &mut app, "photo-tagged");
+    wait_for_recorded(&mut app, handle, "photo title", |window| {
+        window.try_find("photo-title").is_some()
+    });
+    app.update_window(handle, |_, window, cx| {
+        check_compact_film_tag(&recorder, "photos-content", window, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn inspect_memberships_without_editing_separates_multiword_titles(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed(
+        "UPDATE collections SET source_tag = 'travel' WHERE is_landing OR slug = 'mexico';
+         UPDATE collections SET title = 'Mexico 2026', source_tag = 'travel' WHERE slug = 'bikes'",
+    );
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "tagged").await;
+    appearance::check_both_appearances(handle, cx, |window, _| {
+        let titles = window.find_all("photo-collection");
+        assert_eq!(
+            titles
+                .iter()
+                .map(|title| title.value().unwrap())
+                .collect::<Vec<_>>(),
+            ["Portfolio", "Film", "Mexico", "Mexico 2026"]
+        );
+        let separators = window.find_all("collection-separator");
+        assert_eq!(separators.len(), titles.len() - 1);
+        for (pair, separator) in titles.windows(2).zip(separators) {
+            assert_eq!(separator.value(), Some("·"));
+            assert!(separator.visible());
+            assert!(pair[0].bounds().right() <= separator.bounds().left());
+            assert!(separator.bounds().right() <= pair[1].bounds().left());
+        }
+    });
+}
+
+fn public_collection_titles(db_url: &str, photo_id: &str) -> Vec<String> {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = SqlitePool::connect(db_url).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let mut titles = Vec::new();
+        for collection in Collection::list(&mut conn).await.unwrap() {
+            let members = collection.members(&mut conn, None).await.unwrap();
+            if members.iter().any(|photo| photo.id == photo_id) {
+                titles.push(collection.title);
+            }
+        }
+        titles
+    })
+}
+
+#[test]
+fn inspect_memberships_without_editing() {
+    const TEST: &str = "inspect_memberships_without_editing";
+    let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        let catalog = Catalog::new();
+        catalog.seed_tagged_and_untagged_photos();
+        catalog.seed(
+            "UPDATE collections SET source_tag = 'travel' WHERE slug = 'street';
+             UPDATE collections SET source_tag = 'hidden' WHERE slug = 'japan';
+             UPDATE collections SET source_tag = 'film' WHERE slug = 'bikes';
+             INSERT INTO photo_variant_measurements (photo_id, size, format, width, height, byte_count)
+             VALUES ('tagged', 'Sm', 'Jpeg', 12, 8, 949696)",
+        );
+        run_with_storage(&catalog, TEST, "available", thumbnail_fixture);
+        catalog.run_isolated(TEST, "offline", None);
+        return;
+    };
+    let public_titles = public_collection_titles(&db_url, "tagged");
+    assert_eq!(public_titles, ["Street", "Film", "Bikes"]);
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app_with_text_system(AppleTextSystem::new());
+    let handle = open_recorded_photos(&db_url, &mut cx);
+    cx.update_window(handle, |_, window, _| {
+        for action in ["edit-photo", "replace-photo", "delete-photo"] {
+            assert!(window.try_find(action).is_none());
+        }
+    })
+    .unwrap();
+    let preview = match env::var("DESKTOP_TEST_PHOTO_STEP").unwrap().as_str() {
+        "available" => "thumbnail",
+        "offline" => "thumbnail-unavailable",
+        step => panic!("unexpected test step: {step}"),
+    };
+    click(handle, &mut cx, "photo-tagged");
+    wait_for_recorded(&mut cx, handle, preview, |window| {
+        window.try_find("photo-title").is_some()
+            && window
+                .within("detail-preview")
+                .try_find(preview)
+                .is_some_and(|image| image.visible())
+    });
+    cx.update_window(handle, |_, window, _| {
+        let values = |id: &'static str| {
+            window
+                .find_all(id)
+                .iter()
+                .map(|label| {
+                    assert!(label.visible());
+                    label.value().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("photo-collection"), public_titles);
+        assert_eq!(values("catalog-tag"), ["film", "travel"]);
+        assert!(window.try_find("collection-warning").is_none());
+        assert!(window.find("replace-photo").visible());
+        if preview == "thumbnail" {
+            assert_sm_pixels(&recorder, window, "detail-preview", "tagged_Sm");
+        }
+        assert_eq!(
+            window
+                .within("variant-Sm-Jpeg")
+                .find("variant-dimensions")
+                .value(),
+            Some("12 × 8 px")
+        );
+    })
+    .unwrap();
+}
+
+const PHOTO_UUID: &str = "88e8c3d4-218e-4379-8790-d5f2b9edea53";
+
+fn catalog_with_long_photo_identity() -> Catalog {
+    let catalog = Catalog::new();
+    catalog.seed(&format!(
+        "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('{PHOTO_UUID}', '{}', '{}.jpg', 'JPEG', 0, 0)",
+        "A long walk through the mountains at sunset ".repeat(4),
+        "panorama".repeat(16),
+    ));
+    catalog
+}
+
+#[test]
+fn identify_and_copy_the_selected_photo_shows_one_heading() {
+    let catalog = catalog_with_long_photo_identity();
+    let (_, long_title, long_filename) = catalog.only_photo();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app_with_text_system(AppleTextSystem::new());
+    let handle = open_recorded_photos(&catalog.db_url, &mut cx);
+    cx.update_window(handle, |_, window, cx| {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            Theme::change(mode, Some(window), cx);
+            window.render_frame(cx);
+            check_warning_appearance(&recorder, window, "photos-content");
+        }
+        window.click(format!("photo-{PHOTO_UUID}"), cx);
+    })
+    .unwrap();
+    wait_for_recorded(&mut cx, handle, "photo title", |window| {
+        window.try_find("photo-title").is_some()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            Theme::change(mode, Some(window), cx);
+            window.render_frame(cx);
+            check_warning_appearance(&recorder, window, "photos-content");
+            assert!(window.try_find("heading").is_none());
+            assert_eq!(window.find_all("photo-title").len(), 1);
+            let title = window.find("photo-title");
+            assert_eq!(title.value(), Some(long_title.as_str()));
+            let id = window.find("photo-id");
+            assert_eq!(id.value(), Some("88e8c3d4"));
+            assert!(id.visible());
+            assert!(title.bounds().right() <= id.bounds().left());
+            assert!(id.bounds().right() <= window.find("photos-content").bounds().right());
+            let filename = window.find("photo-filename");
+            assert_eq!(filename.value(), Some(long_filename.as_str()));
+            assert!(filename.bounds().right() <= window.find("photos-content").bounds().right());
+            assert!(title.bounds().bottom() <= filename.bounds().top());
+            assert!(filename.bounds().bottom() <= window.find("replace-photo").bounds().top());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn identify_and_copy_the_selected_photo_copies_the_full_uuid(cx: &mut TestAppContext) {
+    let catalog = catalog_with_long_photo_identity();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, PHOTO_UUID).await;
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        cx.update_window(handle, |_, window, cx| {
+            Theme::change(mode, Some(window), cx);
+            window.render_frame(cx);
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+            window.click("photo-id", cx);
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(PHOTO_UUID)
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+async fn identify_and_copy_the_selected_photo_hover_reveals_the_full_uuid(cx: &mut TestAppContext) {
+    let catalog = catalog_with_long_photo_identity();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, PHOTO_UUID).await;
     for replacement in [false, true] {
         if replacement {
             click(handle, cx, "replace-photo");
@@ -895,7 +1231,7 @@ async fn hover_the_short_photo_id_to_read_the_full_uuid(cx: &mut TestAppContext)
         cx.wait_for(handle, Duration::from_secs(2), |window, _| {
             window
                 .try_find("full-photo-id")
-                .is_some_and(|label| label.value() == Some(ID))
+                .is_some_and(|label| label.value() == Some(PHOTO_UUID))
         })
         .await;
     }
@@ -1943,8 +2279,10 @@ async fn avoid_unnecessary_downloads(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn browse_when_a_thumbnail_is_unavailable(cx: &mut TestAppContext) {
-    const TEST: &str = "browse_when_a_thumbnail_is_unavailable";
+async fn inspect_without_an_image_and_browse_when_a_thumbnail_is_unavailable(
+    cx: &mut TestAppContext,
+) {
+    const TEST: &str = "inspect_without_an_image_and_browse_when_a_thumbnail_is_unavailable";
     if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
         let step = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
         let handle = open_photos(&db_url, cx).await;
@@ -1974,12 +2312,19 @@ async fn browse_when_a_thumbnail_is_unavailable(cx: &mut TestAppContext) {
                     .value(),
                 Some("No image")
             );
+            assert_eq!(window.find("photo-title").value(), Some("Tagged photo"));
+            assert_eq!(window.find("photo-filename").value(), Some("tagged.jpg"));
+            assert_eq!(window.find("photo-id").value(), Some("tagged"));
+            assert_eq!(window.find("photo-collection").value(), Some("Film"));
+            assert!(window.find("back-to-photos").visible());
             let row = window.within("variant-Sm-Jpeg");
             assert_eq!(row.find("variant-dimensions").value(), Some("12 × 8 px"));
             assert_eq!(row.find("variant-size").value(), Some("949.7 kB"));
             assert!(window.try_find("measurements-warning").is_some());
         })
         .unwrap();
+        click(handle, cx, "back-to-photos");
+        wait_for(handle, cx, "photo-tagged").await;
         return;
     }
 
