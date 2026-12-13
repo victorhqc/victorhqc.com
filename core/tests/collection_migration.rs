@@ -2,8 +2,7 @@ use core_victorhqc_com::{
     db::migrate,
     models::{
         collection::{Collection, Error as CollectionError},
-        photo::Photo,
-        tag::{Tag, db::Error as TagError},
+        tag::db::Error as TagError,
     },
 };
 use sqlx::{SqliteConnection, SqlitePool, migrate::Migrate, sqlite::SqlitePoolOptions};
@@ -29,13 +28,12 @@ async fn disposable_catalog() -> SqlitePool {
         .unwrap()
 }
 
-async fn pre_migration_catalog() -> SqlitePool {
+async fn catalog_at(version: i64) -> SqlitePool {
     let pool = disposable_catalog().await;
     let mut conn = pool.acquire().await.unwrap();
     conn.ensure_migrations_table().await.unwrap();
     for migration in sqlx::migrate!().iter().filter(|migration| {
-        migration.version <= PRE_COLLECTIONS_VERSION
-            && !migration.migration_type.is_down_migration()
+        migration.version <= version && !migration.migration_type.is_down_migration()
     }) {
         conn.apply(migration).await.unwrap();
     }
@@ -84,13 +82,16 @@ async fn insert_tagged_photo(
 }
 
 async fn legacy_photo_ids(conn: &mut SqliteConnection, tag: &str) -> Vec<String> {
-    let tag = Tag::find_by_name(conn, tag).await.unwrap();
-    Photo::find_by_tag_ids(conn, &vec![tag.id], Some(50), None)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|(_, photo)| photo.id)
-        .collect()
+    sqlx::query_scalar(
+        "SELECT p.id FROM photos p
+         JOIN photo_tags pt ON pt.photo_id = p.id JOIN tags t ON t.id = pt.tag_id
+         WHERE NOT p.deleted AND NOT t.deleted AND t.name = ?
+         ORDER BY p.created_at LIMIT 50",
+    )
+    .bind(tag)
+    .fetch_all(conn)
+    .await
+    .unwrap()
 }
 
 async fn collection_by_slug(conn: &mut SqliteConnection, slug: &str) -> Collection {
@@ -103,8 +104,56 @@ async fn collection_by_slug(conn: &mut SqliteConnection, slug: &str) -> Collecti
 }
 
 #[sqlx::test]
+async fn upgrade_an_existing_catalog() {
+    let pool = catalog_at(20261212000000).await;
+    let mut conn = pool.acquire().await.unwrap();
+    insert_tag(&mut conn, "tag", "street", false).await;
+    insert_tagged_photo(&mut conn, "old", "tag", 1000, false).await;
+    sqlx::raw_sql(
+        "UPDATE photos SET blurhash = 'hash';
+         INSERT INTO exif_metas (id, photo_id, rating, iso, aperture, shutter_speed, focal_length,
+             exposure_compensation, camera_maker, lens_maker, crop_factor, camera_name,
+             date_taken, city, lens_name)
+         VALUES ('exif', 'old', 1, 800, 2.8, '1/100', 35, -0.3, 'Leica', 'Leica', 1, 'M11',
+             '2025-06-15', 'Berlin', 'Summicron 35mm');
+         CREATE TEMP TABLE exif_before AS SELECT * FROM exif_metas;
+         INSERT INTO photo_variant_measurements (photo_id, size, format, width, height, byte_count, sha256)
+         VALUES ('old', 'Sm', 'Jpeg', 12, 8, 500, zeroblob(32));",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    drop(conn);
+
+    migrate(&pool).await.unwrap();
+
+    let exif_changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT * FROM exif_before EXCEPT SELECT * FROM exif_metas)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!exif_changed, "migration changed or removed recorded EXIF");
+
+    let description: Option<String> = sqlx::query_scalar(
+        "SELECT p.description FROM photos p
+         JOIN photo_tags pt ON pt.photo_id = p.id
+         JOIN tags t ON t.id = pt.tag_id
+         JOIN photo_variant_measurements v ON v.photo_id = p.id
+         WHERE p.id = 'old' AND p.title = 'old' AND p.filename = 'old.jpg' AND p.blurhash = 'hash'
+           AND t.name = 'street'
+           AND v.size = 'Sm' AND v.format = 'Jpeg' AND v.width = 12 AND v.height = 8
+           AND v.byte_count = 500 AND v.sha256 = zeroblob(32)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(description, None);
+}
+
+#[sqlx::test]
 async fn a_populated_catalog_retains_its_collections() {
-    let pool = pre_migration_catalog().await;
+    let pool = catalog_at(PRE_COLLECTIONS_VERSION).await;
     let mut conn = pool.acquire().await.unwrap();
     let mut before_migration = Vec::new();
     for (_, slug) in LEGACY_COLLECTIONS {
@@ -224,7 +273,7 @@ async fn missing_and_soft_deleted_tags_do_not_block_migration_on_a_fresh_catalog
 
 #[sqlx::test]
 async fn missing_and_soft_deleted_tags_do_not_block_migration_on_an_existing_catalog() {
-    let pool = pre_migration_catalog().await;
+    let pool = catalog_at(PRE_COLLECTIONS_VERSION).await;
     let mut conn = pool.acquire().await.unwrap();
     insert_tag(&mut conn, "deleted-tag", "portfolio", true).await;
     insert_tagged_photo(&mut conn, "linked-photo", "deleted-tag", 1000, false).await;

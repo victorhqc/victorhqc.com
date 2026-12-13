@@ -116,7 +116,10 @@ pub async fn upload_photo(
             .context(CatalogSnafu)?;
         exif.save(&mut tx).await.context(ExifSnafu)?;
     } else {
-        photo.update(&mut tx).await.context(CatalogSnafu)?;
+        photo
+            .save_replacement(&mut tx)
+            .await
+            .context(CatalogSnafu)?;
         exif.replace(&mut tx).await.context(ExifSnafu)?;
     }
 

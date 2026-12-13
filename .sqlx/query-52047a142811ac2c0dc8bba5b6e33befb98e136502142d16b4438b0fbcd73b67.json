@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "UPDATE photos SET filename = ?, filetype = ?, orientation = ?, blurhash = ?,\n             updated_at = unixepoch() WHERE id = ? AND NOT deleted",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 5
+    },
+    "nullable": []
+  },
+  "hash": "52047a142811ac2c0dc8bba5b6e33befb98e136502142d16b4438b0fbcd73b67"
+}

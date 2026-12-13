@@ -49,7 +49,7 @@ impl HomepageCoverage {
             || (!self.landscapes.is_empty() && proposed.landscapes.is_empty())
     }
 
-    async fn check_change(
+    pub(crate) async fn check_change(
         &self,
         conn: &mut SqliteConnection,
         allow_empty_homepage: bool,

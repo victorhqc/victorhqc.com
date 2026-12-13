@@ -1,8 +1,8 @@
-#[cfg(unix)]
 mod support;
 
 use core_victorhqc_com::{
     db::migrate,
+    models::{collection::Collection, photo::Photo, tag::Tag},
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
 };
 use std::{
@@ -62,6 +62,197 @@ impl Catalog {
         .await
         .unwrap();
     }
+
+    async fn edit(&self, id: &str, args: &[&str]) -> Output {
+        timeout(
+            Duration::from_secs(10),
+            self.command(&["edit", "--id", id]).args(args).output(),
+        )
+        .await
+        .expect("edit did not exit")
+        .unwrap()
+    }
+
+    async fn tags(&self, id: &str) -> Vec<String> {
+        let mut conn = self.pool.acquire().await.unwrap();
+        let mut names: Vec<_> = Tag::find_by_photo_ids(&mut conn, &vec![id.to_owned()])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, tag)| tag.name)
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+#[tokio::test]
+async fn edit_without_uploading() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    sqlx::raw_sql(
+        "INSERT INTO tags (id, name, created_at, updated_at) VALUES
+             ('a', 'street', 0, 0), ('b', 'film', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES
+             ('first', 'a', 'photo-1'), ('second', 'b', 'photo-1');
+         UPDATE photos SET blurhash = 'hash';
+         INSERT INTO exif_metas (id, photo_id, rating, iso, aperture, shutter_speed, focal_length,
+             exposure_compensation, camera_maker, lens_maker, crop_factor, camera_name,
+             date_taken, city, lens_name)
+         VALUES ('original', 'photo-1', 1, 800, 2.8, '1/100', 35, -0.3, 'Leica', 'Leica', 1, 'M11',
+             '2025-06-15', 'Berlin', 'Summicron 35mm');
+         CREATE TEMP TABLE exif_before AS SELECT * FROM exif_metas;
+         INSERT INTO photo_variant_measurements (photo_id, size, format, width, height, byte_count)
+         VALUES ('photo-1', 'Sm', 'Jpeg', 12, 8, 500);",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+
+    let output = catalog
+        .edit(
+            "photo-1",
+            &[
+                "--title",
+                "Night",
+                "--description",
+                "At dusk",
+                "--tags",
+                " Film, berlin, BERLIN, ,night",
+            ],
+        )
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    let photo = Photo::find_by_id(&mut conn, "photo-1").await.unwrap();
+    assert_eq!(photo.title, "Night");
+    assert_eq!(photo.description.as_deref(), Some("At dusk"));
+    assert_eq!(photo.filename, "old.jpg");
+    assert_eq!(photo.blurhash.as_deref(), Some("hash"));
+    assert_eq!(catalog.tags("photo-1").await, ["berlin", "film", "night"]);
+    let mut memberships = Vec::new();
+    for collection in Collection::list(&mut conn).await.unwrap() {
+        let members = collection.members(&mut conn, None).await.unwrap();
+        if let Some(member) = members.first() {
+            assert_eq!(members.len(), 1);
+            assert_eq!(member.id, photo.id);
+            assert_eq!(member.description, photo.description);
+            memberships.push(collection.slug);
+        }
+    }
+    assert_eq!(memberships, ["film", "berlin"]);
+    let exif_changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT * FROM exif_before EXCEPT SELECT * FROM exif_metas)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        !exif_changed,
+        "metadata edit changed or removed recorded EXIF"
+    );
+
+    let retained: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM photo_variant_measurements
+         WHERE photo_id = 'photo-1' AND size = 'Sm'
+         AND format = 'Jpeg' AND width = 12 AND height = 8 AND byte_count = 500)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(retained);
+}
+
+#[tokio::test]
+async fn edit_without_uploading_clears_only_selected_fields() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    let output = catalog
+        .edit("photo-1", &["--tags", "film", "--description", "Original"])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    let output = catalog.edit("photo-1", &["--description", ""]).await;
+    assert!(output.status.success(), "{output:?}");
+    let photo = Photo::find_by_id(&mut conn, "photo-1").await.unwrap();
+    assert_eq!(photo.description, None);
+    assert_eq!(photo.title, "An older photo");
+    assert_eq!(catalog.tags("photo-1").await, ["film"]);
+
+    let output = catalog
+        .edit("photo-1", &["--description", "Restored"])
+        .await;
+    assert!(output.status.success(), "{output:?}");
+    let output = catalog.edit("photo-1", &["--tags", ""]).await;
+    assert!(output.status.success(), "{output:?}");
+    let photo = Photo::find_by_id(&mut conn, "photo-1").await.unwrap();
+    assert_eq!(photo.description.as_deref(), Some("Restored"));
+    assert!(catalog.tags("photo-1").await.is_empty());
+}
+
+#[tokio::test]
+async fn reject_unsafe_or_failed_edits_atomically() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    sqlx::raw_sql(
+        "UPDATE collections SET source_tag = 'cover' WHERE is_landing;
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('a', 'cover', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link', 'a', 'photo-1');",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+    let mut args = vec![
+        "--title",
+        "New",
+        "--description",
+        "Draft",
+        "--tags",
+        "film,street",
+    ];
+    let unchanged = async || {
+        let mut conn = catalog.pool.acquire().await.unwrap();
+        let photo = Photo::find_by_id(&mut conn, "photo-1").await.unwrap();
+        assert_eq!(photo.title, "An older photo");
+        assert_eq!(photo.description, None);
+        assert_eq!(catalog.tags("photo-1").await, ["cover"]);
+        assert_eq!(Tag::list_active_names(&mut conn).await.unwrap(), ["cover"]);
+    };
+    let denied = catalog.edit("photo-1", &args).await;
+    support::assert_homepage_refusal(&denied);
+    assert!(denied.stdout.is_empty());
+    unchanged().await;
+
+    args.push("--allow-empty-homepage");
+    sqlx::query(
+        "CREATE TRIGGER fail_link AFTER INSERT ON photo_tags
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected link'); END",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+    let failed = catalog.edit("photo-1", &args).await;
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty(), "unexpected prompt: {failed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&failed.stderr),
+        "Error: Failed to execute query: error returned from database: (code: 1811) fixture rejected link\n",
+        "expected only the write error, not an interactive prompt"
+    );
+    unchanged().await;
+
+    sqlx::query("DROP TRIGGER fail_link")
+        .execute(&catalog.pool)
+        .await
+        .unwrap();
+    let confirmed = catalog.edit("photo-1", &args).await;
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    let photo = Photo::find_by_id(&mut conn, "photo-1").await.unwrap();
+    assert_eq!(photo.title, "New");
+    assert_eq!(photo.description.as_deref(), Some("Draft"));
+    assert_eq!(catalog.tags("photo-1").await, ["film", "street"]);
 }
 
 fn configure_test_storage(command: &mut Command, s3: &TcpListener) {
@@ -561,6 +752,92 @@ mod transfers {
             format!("{measurements}Photo ID: photo-1\n")
         );
         assert_eq!(inspect(&catalog, "photo-1").await, measurements);
+    }
+
+    #[tokio::test]
+    async fn preserve_editorial_metadata_on_replacement() {
+        use core_victorhqc_com::{
+            aws::image_size::ImageType, models::photo::Orientation, photo::prepare_photo,
+        };
+
+        let catalog = Catalog::new().await;
+        let (id, original) = upload_fixture(&catalog).await;
+        let edited = catalog
+            .edit(
+                &id,
+                &[
+                    "--title",
+                    "Edited",
+                    "--description",
+                    "Sunrise",
+                    "--tags",
+                    "film,street",
+                ],
+            )
+            .await;
+        assert!(edited.status.success(), "{edited:?}");
+        sqlx::query(
+            "CREATE TRIGGER protect_editorial_fields BEFORE UPDATE OF title, description ON photos
+             BEGIN SELECT RAISE(ABORT, 'replacement wrote editorial fields'); END",
+        )
+        .execute(&catalog.pool)
+        .await
+        .unwrap();
+
+        catalog.source_with_camera("portrait.jpg", 8, 12, json!({"Model":"M10","Make":"LEICA"}));
+        let path = catalog.dir.path().join("portrait.jpg");
+        RgbImage::from_pixel(8, 12, Rgb([200, 50, 20]))
+            .save(&path)
+            .unwrap();
+        let replacement = catalog
+            .transfer(
+                &[
+                    "re-upload",
+                    "--id",
+                    &id,
+                    "--source",
+                    "portrait.jpg",
+                    "--non-interactive",
+                ],
+                None,
+                None,
+            )
+            .await;
+        let measurements = transferred_measurements(&replacement, &id);
+        assert_ne!(measurements, transferred_measurements(&original, &id));
+        assert_eq!(inspect(&catalog, &id).await, measurements);
+
+        let expected = prepare_photo(&path).unwrap();
+        assert_eq!(expected.variants.len(), replacement.requests.len());
+        for output in &expected.variants {
+            let size = &output.variant.size;
+            let key = match output.variant.kind {
+                ImageType::Jpeg => format!("{id}_{size}"),
+                ImageType::Webp => format!("{id}_Webp_{size}"),
+            };
+            let uploaded = replacement.requests.iter().find(|r| r.key == key).unwrap();
+            assert!(
+                uploaded.body == output.bytes(),
+                "{key} does not contain the replacement image"
+            );
+        }
+
+        let mut conn = catalog.pool.acquire().await.unwrap();
+        let photo = Photo::find_by_id(&mut conn, &id).await.unwrap();
+        assert_eq!(photo.id, id);
+        assert_eq!(photo.title, "Edited");
+        assert_eq!(photo.description.as_deref(), Some("Sunrise"));
+        assert_eq!(catalog.tags(&id).await, ["film", "street"]);
+        assert_eq!(photo.filename, "portrait.jpg");
+        assert_eq!(photo.orientation, Orientation::Portrait);
+        assert_eq!(photo.blurhash, Some(expected.blurhash));
+        let camera: String =
+            sqlx::query_scalar("SELECT camera_name FROM exif_metas WHERE photo_id = ?")
+                .bind(&id)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(camera, "M10");
     }
 
     #[tokio::test]

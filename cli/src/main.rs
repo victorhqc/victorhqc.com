@@ -6,7 +6,9 @@ mod photo;
 mod utils;
 
 use clap::{Parser, Subcommand};
-use core_victorhqc_com::{aws::S3, db::get_pool, models::collection, sqlx::SqlitePool};
+use core_victorhqc_com::{
+    aws::S3, db::get_pool, models::collection, photo::edit::edit_photo, sqlx::SqlitePool,
+};
 use std::{error::Error, path::Path, process::ExitCode};
 
 #[tokio::main]
@@ -15,10 +17,12 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");
-            if matches!(
-                error.downcast_ref(),
-                Some(collection::Error::HomepageConfirmation)
-            ) {
+            if snafu::ChainCompat::new(error.as_ref()).any(|cause| {
+                matches!(
+                    cause.downcast_ref(),
+                    Some(collection::Error::HomepageConfirmation)
+                )
+            }) {
                 eprintln!("Confirm with --allow-empty-homepage.");
             }
             ExitCode::FAILURE
@@ -47,6 +51,25 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let pool = local_catalog_pool().await?;
             let mut conn = pool.acquire().await?;
             commands::inspect::run(&mut conn, &id).await?;
+        }
+        Commands::Edit {
+            id,
+            title,
+            description,
+            tags,
+            allow_empty_homepage,
+        } => {
+            let pool = local_catalog_pool().await?;
+            let mut conn = pool.acquire().await?;
+            edit_photo(
+                &mut conn,
+                &id,
+                title.as_deref(),
+                description.as_deref(),
+                tags.as_deref(),
+                allow_empty_homepage,
+            )
+            .await?;
         }
         Commands::Create {
             source,
@@ -134,6 +157,26 @@ enum Commands {
         #[arg(short, long)]
         id: String,
     },
+    /// Edit photo metadata in the local catalog without uploading.
+    #[command(group(clap::ArgGroup::new("fields")
+        .args(["title", "description", "tags"])
+        .multiple(true)
+        .required(true)))]
+    Edit {
+        #[arg(short, long)]
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Use an empty string to clear the description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Replace all tags with a comma-separated list. Use an empty string for no tags.
+        #[arg(long)]
+        tags: Option<String>,
+        /// Confirm removing the last homepage landscape.
+        #[arg(long)]
+        allow_empty_homepage: bool,
+    },
     #[command(arg_required_else_help = true)]
     Create {
         #[arg(short, long)]
@@ -181,6 +224,20 @@ mod tests {
         Cli::try_parse_from(std::iter::once("cli-victorhqc-com").chain(args.iter().copied()))
             .unwrap_or_else(|error| panic!("Could not parse {args:?}: {error}"))
             .command
+    }
+
+    #[test]
+    fn edit_without_uploading_requires_a_field_but_not_specifically_a_title() {
+        let error =
+            Cli::try_parse_from(["cli-victorhqc-com", "edit", "--id", "photo-1"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let message = error.to_string();
+        for field in ["--title", "--description", "--tags"] {
+            assert!(message.contains(field), "{message}");
+        }
     }
 
     #[test]

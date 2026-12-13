@@ -1713,6 +1713,48 @@ fn assert_sm_pixels(
 }
 
 #[test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+fn reuse_the_cached_sm_preview_after_a_description_only_edit() {
+    use sha2::{Digest, Sha256};
+
+    const TEST: &str = "reuse_the_cached_sm_preview_after_a_description_only_edit";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    Catalog::record_sm(&catalog.db_url, "tagged_Sm");
+    let requests = with_storage(
+        |_| thumbnail_fixture("tagged_Sm"),
+        |endpoint| {
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            run_cli(
+                catalog.dir.path(),
+                &catalog.db_url,
+                &["edit", "--id", "photo-1", "--description", "At dusk"],
+            );
+            let digest: Vec<u8> = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut conn = SqliteConnection::connect(&catalog.db_url).await.unwrap();
+                sqlx::query_scalar(
+                    "SELECT sha256 FROM photo_variant_measurements v JOIN photos p ON p.id = v.photo_id
+                     WHERE p.description = 'At dusk' AND v.size = 'Sm' AND v.format = 'Jpeg'",
+                )
+                .fetch_one(&mut conn)
+                .await
+                .unwrap()
+            });
+            assert_eq!(
+                digest,
+                Sha256::digest(thumbnail_fixture("tagged_Sm").unwrap()).to_vec()
+            );
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+        },
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].key, "photo-1_Sm");
+}
+
+#[test]
 fn reopen_an_already_viewed_photo_offline() {
     const TEST: &str = "reopen_an_already_viewed_photo_offline";
     if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
@@ -3340,6 +3382,10 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
 }
 
 fn cli_inspect(home: &Path, db_url: &str, id: &str) -> String {
+    run_cli(home, db_url, &["inspect", "--id", id])
+}
+
+fn run_cli(home: &Path, db_url: &str, args: &[&str]) -> String {
     let binary = env::current_exe()
         .unwrap()
         .parent()
@@ -3353,7 +3399,7 @@ fn cli_inspect(home: &Path, db_url: &str, id: &str) -> String {
         .env("HOME", home)
         .env("DATABASE_URL", db_url)
         .stdin(Stdio::null())
-        .args(["inspect", "--id", id])
+        .args(args)
         .output()
         .unwrap_or_else(|error| panic!("Build {} first: {error}", binary.display()));
     assert!(output.status.success(), "{output:?}");

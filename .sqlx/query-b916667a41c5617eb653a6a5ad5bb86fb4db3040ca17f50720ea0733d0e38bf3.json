@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n                SELECT id, title, filename, filetype, orientation, blurhash,\n                       created_at, updated_at, deleted\n                FROM photos AS p\n                WHERE deleted = false\n                ORDER BY created_at ASC\n                ",
+  "query": "\n                SELECT id, title, description, filename, filetype, orientation, blurhash,\n                       created_at, updated_at, deleted\n                FROM photos AS p\n                WHERE deleted = false\n                ORDER BY created_at ASC\n                ",
   "describe": {
     "columns": [
       {
@@ -14,38 +14,43 @@
         "type_info": "Text"
       },
       {
-        "name": "filename",
+        "name": "description",
         "ordinal": 2,
         "type_info": "Text"
       },
       {
-        "name": "filetype",
+        "name": "filename",
         "ordinal": 3,
         "type_info": "Text"
       },
       {
-        "name": "orientation",
+        "name": "filetype",
         "ordinal": 4,
         "type_info": "Text"
       },
       {
-        "name": "blurhash",
+        "name": "orientation",
         "ordinal": 5,
         "type_info": "Text"
       },
       {
-        "name": "created_at",
+        "name": "blurhash",
         "ordinal": 6,
-        "type_info": "Datetime"
+        "type_info": "Text"
       },
       {
-        "name": "updated_at",
+        "name": "created_at",
         "ordinal": 7,
         "type_info": "Datetime"
       },
       {
-        "name": "deleted",
+        "name": "updated_at",
         "ordinal": 8,
+        "type_info": "Datetime"
+      },
+      {
+        "name": "deleted",
+        "ordinal": 9,
         "type_info": "Bool"
       }
     ],
@@ -55,6 +60,7 @@
     "nullable": [
       false,
       false,
+      true,
       false,
       false,
       false,
@@ -64,5 +70,5 @@
       false
     ]
   },
-  "hash": "c1d075dad04ecf1ca74ef706ee680eb3e19f6643ae4dfbd8c9b28f9d68a0c293"
+  "hash": "b916667a41c5617eb653a6a5ad5bb86fb4db3040ca17f50720ea0733d0e38bf3"
 }

@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub struct Photo {
     pub id: String,
     pub title: String,
+    pub description: Option<String>,
     pub filename: String,
     pub filetype: FileType,
     pub orientation: Orientation,
@@ -41,6 +42,7 @@ impl Photo {
         Ok(Photo {
             id,
             title: title.to_string(),
+            description: None,
             filetype,
             filename: filename.to_string(),
             orientation,

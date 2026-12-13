@@ -125,6 +125,27 @@ rows. Assigning an empty collection or losing the last homepage landscape
 requires `--allow-empty-homepage`. The CLI fails without prompting if that
 flag is missing. Collection commands do not use S3 or publish changes.
 
+### Edit local photos
+
+After applying the catalog migrations, set `DATABASE_URL` to the local SQLite
+catalog. `edit` never prompts, transfers images, or publishes changes. It does
+not need storage credentials.
+
+```sh
+cargo run -p cli-victorhqc-com -- edit --id PHOTO_ID --title "Night walk" --description "Berlin at dusk" --tags "street,film"
+cargo run -p cli-victorhqc-com -- edit --id PHOTO_ID --description ""
+cargo run -p cli-victorhqc-com -- edit --id PHOTO_ID --tags ""
+```
+
+Supply at least one field. Omitted fields stay unchanged. An empty description
+clears it. `--tags` replaces the entire set, trimming spaces, lowercasing names
+and dropping duplicates. An empty list removes all tags, not the photo.
+Collection membership follows the saved tags.
+
+If retagging would remove the last homepage landscape, the whole edit fails.
+Repeat the command with `--allow-empty-homepage` to confirm. A failed write
+also leaves all fields and tag links unchanged.
+
 ### Upload and inspect local photos
 
 Apply the catalog migrations before using these commands. For uploads, configure
@@ -253,7 +274,7 @@ too: the app reads `.env` only when `DATABASE_URL` is unset.
    Review each output's width, height, and encoded
    byte count. No variants are uploaded until you click **Upload to S3**.
 4. After upload, the catalog has the same measurements as CLI `inspect`.
-   Replacement keeps the photo's ID, title, and tags.
+   Replacement keeps the photo's ID, title, description, and tags.
 
 To exercise both upload paths on macOS without a bucket or credentials:
 
