@@ -10,7 +10,14 @@ use gpui_kit::{
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Membership {
     tags: Vec<String>,
-    titles: Vec<String>,
+    pub(super) collections: Vec<CollectionInfo>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CollectionInfo {
+    position: i64,
+    pub(super) slug: String,
+    pub(super) title: String,
 }
 
 impl Membership {
@@ -18,25 +25,28 @@ impl Membership {
         tags.sort_unstable();
         tags.dedup();
 
-        let titles = Self::matching_titles(&tags, collections);
-
-        Self { tags, titles }
+        let collections = Self::matching_collections(&tags, collections);
+        Self { tags, collections }
     }
 
     pub(super) fn refresh(&mut self, collections: &[Collection]) {
-        self.titles = Self::matching_titles(&self.tags, collections);
+        self.collections = Self::matching_collections(&self.tags, collections);
     }
 
-    fn matching_titles(tags: &[String], collections: &[Collection]) -> Vec<String> {
+    fn matching_collections(tags: &[String], collections: &[Collection]) -> Vec<CollectionInfo> {
         collections
             .iter()
             .filter(|collection| tags.contains(&collection.source_tag))
-            .map(|collection| collection.title.clone())
+            .map(|collection| CollectionInfo {
+                position: collection.navigation_position,
+                slug: collection.slug.clone(),
+                title: collection.title.clone(),
+            })
             .collect()
     }
 
     pub(super) fn uncategorized(&self) -> bool {
-        self.titles.is_empty()
+        self.collections.is_empty()
     }
 
     pub(super) fn tag_row(&self, cx: &App) -> Option<impl IntoElement> {
@@ -55,20 +65,29 @@ impl Membership {
             .flex_wrap()
             .gap_2()
             .child(Label::new(label).text_color(cx.theme().muted_foreground))
-            .children(self.titles.iter().enumerate().map(|(index, title)| {
-                h_flex()
-                    .id(index)
-                    .max_w_full()
-                    .gap_2()
-                    .when(index > 0, |item| {
-                        item.child(
-                            Label::new("·")
-                                .id("collection-separator")
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    })
-                    .child(Label::new(title.clone()).id("photo-collection").min_w_0())
-            }))
+            .children(
+                self.collections
+                    .iter()
+                    .enumerate()
+                    .map(|(index, collection)| {
+                        h_flex()
+                            .id(index)
+                            .max_w_full()
+                            .gap_2()
+                            .when(index > 0, |item| {
+                                item.child(
+                                    Label::new("·")
+                                        .id("collection-separator")
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                            })
+                            .child(
+                                Label::new(collection.title.clone())
+                                    .id("photo-collection")
+                                    .min_w_0(),
+                            )
+                    }),
+            )
     }
 }
 

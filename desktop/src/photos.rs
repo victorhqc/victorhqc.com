@@ -1,6 +1,7 @@
 mod card;
 mod grid;
 mod heading;
+mod layout;
 mod membership;
 mod variants;
 
@@ -42,6 +43,7 @@ use gpui_kit::{
     px,
 };
 use grid::PhotoGrid;
+use layout::Layout;
 use membership::Membership;
 use rust_i18n::t;
 use std::{path::PathBuf, rc::Rc, sync::Arc};
@@ -210,6 +212,7 @@ pub(crate) struct PhotosView {
     db_url: String,
     locale: &'static str,
     photos: Arc<[PhotoCard]>,
+    layout: Layout,
     grid: PhotoGrid,
     thumbnails: Rc<Thumbnails>,
     page: Page,
@@ -277,6 +280,7 @@ impl PhotosView {
             db_url,
             locale,
             photos: Arc::default(),
+            layout: Layout::restore(cx),
             grid: PhotoGrid::new(),
             thumbnails: Rc::new(Thumbnails::configured(locale)),
             page: Page::Loading,
@@ -284,8 +288,13 @@ impl PhotosView {
     }
 
     fn set_photos(&mut self, photos: Vec<PhotoCard>) {
-        self.grid.reset(photos.len());
         self.photos = photos.into();
+        self.reset_grid();
+    }
+
+    fn reset_grid(&mut self) {
+        self.grid
+            .reset(self.layout, &self.photos, self.text("uncategorized"));
     }
 
     pub(crate) fn refresh_memberships(
@@ -299,6 +308,7 @@ impl PhotosView {
         if let Page::Detail(Ok(detail)) = &mut self.page {
             detail.membership.refresh(collections);
         }
+        self.reset_grid();
         cx.notify();
     }
 
@@ -324,6 +334,7 @@ impl PhotosView {
                             card.photo = detail.photo.clone();
                             card.membership = detail.membership.clone();
                             card.sm_digest = detail.sm_digest().map(<[u8]>::to_vec);
+                            view.reset_grid();
                         }
                         Ok(detail)
                     }
@@ -728,22 +739,25 @@ impl PhotosView {
                 if photos.is_empty() {
                     return content.child(Label::new(self.text("no_photos")));
                 }
-                content.child(self.grid.render(photos, move |card, window, cx| {
-                    let selected = card.photo.id.clone();
-                    let view = view.clone();
-                    let preview = thumbnails.preview(
-                        &card.photo,
-                        card.sm_digest.as_deref(),
-                        ObjectFit::Cover,
-                        window,
-                        cx,
-                    );
-                    card.render(preview, &warning, cx, move |_, window, cx| {
-                        let _ = view.update(cx, |view, cx| {
-                            view.inspect(selected.clone(), window, cx);
-                        });
-                    })
-                }))
+                content.child(
+                    self.grid
+                        .render(photos, self.locale, cx, move |card, window, cx| {
+                            let selected = card.photo.id.clone();
+                            let view = view.clone();
+                            let preview = thumbnails.preview(
+                                &card.photo,
+                                card.sm_digest.as_deref(),
+                                ObjectFit::Cover,
+                                window,
+                                cx,
+                            );
+                            card.render(preview, &warning, cx, move |_, window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.inspect(selected.clone(), window, cx);
+                                });
+                            })
+                        }),
+                )
             })
     }
 

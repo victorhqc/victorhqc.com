@@ -7,6 +7,8 @@ pub(crate) enum DesktopIcon {
     Plus,
     LoaderPinwheel,
     RotateCw,
+    Rows,
+    LayoutGrid,
 }
 
 impl DesktopIcon {
@@ -20,6 +22,8 @@ impl DesktopIcon {
             DesktopIcon::Plus => include_bytes!("../../assets/icons/plus.svg"),
             DesktopIcon::LoaderPinwheel => include_bytes!("../../assets/icons/loader-pinwheel.svg"),
             DesktopIcon::RotateCw => include_bytes!("../../assets/icons/rotate-cw.svg"),
+            DesktopIcon::Rows => include_bytes!("../../assets/icons/rows-3.svg"),
+            DesktopIcon::LayoutGrid => include_bytes!("../../assets/icons/layout-grid.svg"),
         }
     }
 }
@@ -45,6 +49,8 @@ mod tests {
             DesktopIcon::Plus,
             DesktopIcon::LoaderPinwheel,
             DesktopIcon::RotateCw,
+            DesktopIcon::Rows,
+            DesktopIcon::LayoutGrid,
         ]
         .map(|icon| {
             let image = renderer.render_single_frame(icon.svg(), 1.).unwrap();

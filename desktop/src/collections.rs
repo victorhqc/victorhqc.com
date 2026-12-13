@@ -552,9 +552,11 @@ impl CatalogView {
             .accessibility_label(label.clone())
             .tooltip(label)
             .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx)));
-        let detail = self.photos.as_ref().filter(|photos| {
-            self.destination == Destination::Photos && photos.read(cx).is_detail()
-        });
+        let photos = self
+            .photos
+            .as_ref()
+            .filter(|_| self.destination == Destination::Photos);
+        let detail = photos.filter(|photos| photos.read(cx).is_detail());
         let controls = h_flex()
             .pl(px(80.))
             .pr_1()
@@ -579,14 +581,19 @@ impl CatalogView {
                         }),
                 )
             });
-        TitleBar::new().pl_0().child(
-            h_flex().h_full().child(controls).child(
-                Label::new(self.text("app_title"))
-                    .id("window-title")
-                    .ml_5()
-                    .font_semibold(),
-            ),
-        )
+        TitleBar::new()
+            .pl_0()
+            .child(
+                h_flex().h_full().child(controls).child(
+                    Label::new(self.text("app_title"))
+                        .id("window-title")
+                        .ml_5()
+                        .font_semibold(),
+                ),
+            )
+            .children(
+                photos.and_then(|photos| crate::photos::PhotosView::layout_controls(photos, cx)),
+            )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {

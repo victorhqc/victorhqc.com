@@ -10,11 +10,11 @@ use core_victorhqc_com::{
     db::migrate,
     models::collection::Collection,
     photo::prepare_photo,
-    sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
+    sqlx::{self, Connection, SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions},
 };
 use gpui_apple::AppleTextSystem;
 use gpui_kit::{
-    AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, Pixels, ScrollDelta,
+    AnyWindowHandle, AppContext, AtlasTile, HeadlessAppContext, Pixels, Role, ScrollDelta,
     TestAppContext, Window,
     base::{Root, test_support::texts},
     component::{ActiveTheme, IconName, IconNamed, Theme, ThemeMode},
@@ -120,6 +120,19 @@ impl Catalog {
 
     fn seed(&self, statements: &str) {
         Self::execute(&self.db_url, statements);
+    }
+
+    fn observe_data_version(&self) -> impl FnMut() -> i64 {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // SQLite data versions are only comparable on the same connection.
+        let mut observer = runtime
+            .block_on(SqliteConnection::connect(&self.db_url))
+            .unwrap();
+        move || {
+            runtime
+                .block_on(sqlx::query_scalar("PRAGMA data_version").fetch_one(&mut observer))
+                .unwrap()
+        }
     }
 
     fn execute(db_url: &str, statements: &str) {
@@ -878,6 +891,253 @@ fn resize_small_catalog(handle: AnyWindowHandle, cx: &mut TestAppContext, check:
             check(window);
         })
         .unwrap();
+    }
+}
+
+fn catalog_with_photo_sections() -> Catalog {
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed_legacy_photo();
+    catalog.seed(
+        "UPDATE collections SET source_tag = 'travel' WHERE slug = 'street';
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('older', 'travel', 'photo-1');
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, deleted)
+         VALUES ('gone', 'Deleted', 'gone.jpg', 'JPEG', 3, 3, TRUE);",
+    );
+    catalog
+}
+
+#[test]
+fn browse_all_photos() {
+    let catalog = catalog_with_photo_sections();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let [all, grouped] = recorder.reference_icons(
+        &mut cx,
+        [
+            ("rows-3.svg", include_bytes!("../assets/icons/rows-3.svg")),
+            (
+                "layout-grid.svg",
+                include_bytes!("../assets/icons/layout-grid.svg"),
+            ),
+        ],
+    );
+    let handle = open_recorded_photos(&catalog.db_url, &mut cx);
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..2 {
+            for (id, expected) in [("all-photos", all), ("by-collection", grouped)] {
+                let control = window.within("title-bar").find(id);
+                assert_eq!(recorder.painted_tile(window, control.bounds()), expected);
+            }
+            window.click("toggle-sidebar", cx);
+        }
+        window.click("by-collection", cx);
+        window.within("title-bar").click("all-photos", cx);
+        assert_eq!(window.find("all-photos").label(), Some("All photos"));
+        assert_eq!(window.find("all-photos").checked(), Some(true));
+        assert!(window.find_all("section-title").is_empty());
+        assert_eq!(
+            window
+                .find_all("photo-card-title")
+                .iter()
+                .map(|title| title.value().unwrap())
+                .collect::<Vec<_>>(),
+            ["Untagged photo", "Tagged photo", "An older photo"]
+        );
+    })
+    .unwrap();
+}
+
+fn assert_read_only_heading(window: &mut Window, id: &'static str) {
+    let heading = window.within(id);
+    assert_eq!(heading.find("section-title").role(), Some(Role::Label));
+    let controls = heading
+        .elements()
+        .into_iter()
+        .filter(|element| element.role() != Some(Role::Label))
+        .map(|element| (element.role(), element.expanded().is_some()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        controls,
+        [(Some(Role::Button), true)],
+        "{id} should only offer the section toggle"
+    );
+}
+
+#[gpui_kit::test]
+async fn browse_by_collection(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(1032.), px(1300.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let control = window
+            .within("title-bar")
+            .try_find("by-collection")
+            .expect("missing By collection control");
+        assert_eq!(control.label(), Some("By collection"));
+        window.click("by-collection", cx);
+        let labels = |id: &'static str| {
+            window
+                .find_all(id)
+                .iter()
+                .map(|label| label.value().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("section-title"), ["Street", "Film", "Uncategorized"]);
+        assert_eq!(labels("section-count"), ["2", "1", "1"]);
+        assert_eq!(
+            labels("photo-card-title"),
+            [
+                "Tagged photo",
+                "An older photo",
+                "Tagged photo",
+                "Untagged photo"
+            ]
+        );
+        for id in ["group-street", "group-film", "uncategorized"] {
+            assert_read_only_heading(window, id);
+            window.within(id).click("section-title", cx);
+            assert_read_only_heading(window, id);
+        }
+        assert_eq!(window.find_all("collection-warning").len(), 1);
+        assert_eq!(
+            window
+                .within("photo-untagged")
+                .find("collection-warning")
+                .value(),
+            Some("Not in any collection")
+        );
+    })
+    .unwrap();
+    for section in ["group-street-row-0", "group-film-row-0"] {
+        cx.update_window(handle, |_, window, cx| {
+            window.within(section).click("photo-tagged", cx);
+        })
+        .unwrap();
+        wait_for(handle, cx, "photo-title").await;
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find("photo-id").value(), Some("tagged"));
+            window.click("back-to-photos", cx);
+        })
+        .unwrap();
+    }
+}
+
+fn assert_other_sections_unchanged(window: &mut Window) {
+    for (section, photo) in [
+        ("group-film", "photo-tagged"),
+        ("uncategorized", "photo-untagged"),
+    ] {
+        assert_eq!(
+            window.within(section).find("section-count").value(),
+            Some("1"),
+            "{section} should still have one member"
+        );
+        assert!(
+            window
+                .within(format!("{section}-row-0"))
+                .find(photo)
+                .visible(),
+            "{photo} should remain visible in {section}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+async fn collapse_a_section_without_editing_it(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let mut data_version = catalog.observe_data_version();
+    let before = data_version();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(1032.), px(1550.)));
+    click(handle, cx, "by-collection");
+    cx.update_window(handle, |_, window, cx| {
+        assert_other_sections_unchanged(window);
+        let toggle = window
+            .try_find("toggle-group-street")
+            .expect("missing section toggle");
+        assert_eq!(toggle.expanded(), Some(true));
+        assert_eq!(toggle.label(), Some("Collapse Street"));
+        window.click("toggle-group-street", cx);
+        assert_eq!(window.find("toggle-group-street").expanded(), Some(false));
+        assert_eq!(
+            window.find("toggle-group-street").label(),
+            Some("Expand Street")
+        );
+        assert_other_sections_unchanged(window);
+        assert!(window.try_find("photo-photo-1").is_none());
+        assert_eq!(window.find_all("photo-tagged").len(), 1);
+    })
+    .unwrap();
+    cx.simulate_window_resize(handle, size(px(620.), px(1550.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("photo-photo-1").is_none());
+        assert_other_sections_unchanged(window);
+        window.click("toggle-group-street", cx);
+        for same_row in [false, true, false] {
+            let shared = window.find_all("photo-tagged");
+            assert_eq!(shared.len(), 2);
+            let older = window.find("photo-photo-1").bounds();
+            assert_eq!(shared[0].bounds().top() == older.top(), same_row);
+            assert!(older.bottom() < shared[1].bounds().top());
+            assert_eq!(window.find_all("section-count")[0].value(), Some("2"));
+            assert_other_sections_unchanged(window);
+            window.press("cmd-b", cx);
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        data_version(),
+        before,
+        "browsing must not modify the catalog"
+    );
+}
+
+#[gpui_kit::test]
+async fn restore_the_selected_mode(cx: &mut TestAppContext) {
+    const TEST: &str = "restore_the_selected_mode";
+    let Ok(url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        let catalog = catalog_with_photo_sections();
+        for step in ["select grouped", "restore grouped", "restore all"] {
+            catalog.run_isolated(TEST, step, None);
+        }
+        return;
+    };
+    cx.update(desktop::enable_preferences);
+    let handle = open_photos_in(&url, "es-MX", cx).await;
+    let check = |window: &Window, grouped| {
+        assert_eq!(window.find("all-photos").label(), Some("Todas las fotos"));
+        assert_eq!(window.find("by-collection").label(), Some("Por colección"));
+        assert_eq!(window.find("by-collection").checked(), Some(grouped));
+        assert_eq!(window.find("all-photos").checked(), Some(!grouped));
+        assert_eq!(!window.find_all("section-title").is_empty(), grouped);
+    };
+    match env::var("DESKTOP_TEST_PHOTO_STEP").unwrap().as_str() {
+        "select grouped" => {
+            click(handle, cx, "by-collection");
+            click(handle, cx, "photo-photo-1");
+            wait_for(handle, cx, "photo-title").await;
+            cx.update_window(handle, |_, window, cx| {
+                assert!(window.try_find("by-collection").is_none());
+                window.click("back-to-photos", cx);
+                check(window, true);
+            })
+            .unwrap();
+        }
+        "restore grouped" => {
+            cx.update_window(handle, |_, window, cx| {
+                check(window, true);
+                window.click("all-photos", cx);
+                check(window, false);
+            })
+            .unwrap();
+        }
+        "restore all" => cx
+            .update_window(handle, |_, window, _| check(window, false))
+            .unwrap(),
+        step => panic!("unexpected test step: {step}"),
     }
 }
 
