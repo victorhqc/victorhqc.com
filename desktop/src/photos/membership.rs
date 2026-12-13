@@ -1,4 +1,4 @@
-use crate::components::compact_tag;
+use crate::components::{compact_tag, fuzzy_match};
 use core_victorhqc_com::models::collection::Collection;
 use gpui_kit::{
     App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled,
@@ -47,6 +47,14 @@ impl Membership {
 
     pub(super) fn uncategorized(&self) -> bool {
         self.collections.is_empty()
+    }
+
+    pub(super) fn matches(&self, query: &str) -> bool {
+        self.tags.iter().any(|tag| fuzzy_match(tag, query))
+            || self
+                .collections
+                .iter()
+                .any(|collection| fuzzy_match(&collection.title, query))
     }
 
     pub(super) fn tag_row(&self, cx: &App) -> Option<impl IntoElement> {

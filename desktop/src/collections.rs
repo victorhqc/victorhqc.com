@@ -1,6 +1,6 @@
 use crate::{
     app::run_in_background,
-    components::{DesktopIcon, compact_tag, confirm_empty_homepage},
+    components::{DesktopIcon, compact_tag, confirm_empty_homepage, fuzzy_match},
 };
 use core_victorhqc_com::{
     models::{
@@ -35,9 +35,19 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 mod appearance_tests;
 
-gpui_kit::actions!(desktop, [CancelCollection, SaveCollection, ToggleSidebar]);
+gpui_kit::actions!(
+    desktop,
+    [
+        CancelCollection,
+        SaveCollection,
+        ToggleSidebar,
+        FindPhotos,
+        ClosePhotoSearch
+    ]
+);
 
 const FORM_CONTEXT: &str = "CollectionForm";
+const PHOTO_LIST_CONTEXT: &str = "PhotoList";
 const SIDEBAR_WIDTH: gpui_kit::Pixels = px(152.);
 
 pub(crate) fn bind_keys(cx: &mut App) {
@@ -45,6 +55,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", CancelCollection, Some(FORM_CONTEXT)),
         KeyBinding::new("cmd-s", SaveCollection, Some("EditCollection")),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-f", FindPhotos, Some(PHOTO_LIST_CONTEXT)),
+        KeyBinding::new("escape", ClosePhotoSearch, Some(PHOTO_LIST_CONTEXT)),
     ]);
 }
 
@@ -153,11 +165,7 @@ impl SelectItem for SourceTag {
     }
 
     fn matches(&self, query: &str) -> bool {
-        let mut name = self.0.chars().flat_map(char::to_lowercase);
-        query
-            .chars()
-            .flat_map(char::to_lowercase)
-            .all(|needle| name.any(|ch| ch == needle))
+        fuzzy_match(&self.0, query)
     }
 }
 
@@ -809,6 +817,12 @@ impl CatalogView {
             }))
     }
 
+    fn photo_list(&self, cx: &App) -> Option<&Entity<crate::photos::PhotosView>> {
+        self.photos
+            .as_ref()
+            .filter(|photos| self.destination == Destination::Photos && photos.read(cx).is_list())
+    }
+
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (icon, label) = if self.sidebar_collapsed {
             (DesktopIcon::PanelLeftOpen, "open_sidebar")
@@ -863,7 +877,8 @@ impl CatalogView {
                 ),
             )
             .children(
-                photos.and_then(|photos| crate::photos::PhotosView::layout_controls(photos, cx)),
+                self.photo_list(cx)
+                    .map(|photos| crate::photos::PhotosView::list_controls(photos, cx)),
             )
     }
 
@@ -931,6 +946,16 @@ impl Render for CatalogView {
             .size_full()
             .bg(cx.theme().background)
             .track_focus(&self.focus)
+            .when_some(self.photo_list(cx).cloned(), |this, photos| {
+                let find = photos.clone();
+                this.key_context(PHOTO_LIST_CONTEXT)
+                    .on_action(move |_: &FindPhotos, window, cx| {
+                        find.update(cx, |view, cx| view.focus_search(window, cx))
+                    })
+                    .on_action(move |_: &ClosePhotoSearch, _, cx| {
+                        photos.update(cx, |view, cx| view.close_search(cx))
+                    })
+            })
             .when(self.editor().is_some(), |this| {
                 this.key_context("EditCollection").on_action(
                     cx.listener(|view, _: &SaveCollection, window, cx| view.save_form(window, cx)),

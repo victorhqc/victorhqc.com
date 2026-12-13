@@ -1,4 +1,4 @@
-use super::{Page, PhotosView};
+use super::PhotosView;
 use crate::{Preferences, components::DesktopIcon};
 use gpui_kit::{
     App, Context, Entity, IntoElement, ParentElement, Styled,
@@ -6,7 +6,9 @@ use gpui_kit::{
         Selectable, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
+        input::Input,
     },
+    px,
 };
 use std::fs;
 
@@ -55,7 +57,7 @@ impl PhotosView {
         }
 
         self.layout = layout;
-        self.reset_grid();
+        self.reset_grid(cx);
 
         if let Err(error) = layout.save(cx) {
             eprintln!("Could not save photo layout: {error}");
@@ -64,15 +66,8 @@ impl PhotosView {
         cx.notify();
     }
 
-    pub(crate) fn layout_controls(
-        photos: &Entity<Self>,
-        cx: &App,
-    ) -> Option<impl IntoElement + use<>> {
+    pub(crate) fn list_controls(photos: &Entity<Self>, cx: &App) -> impl IntoElement + use<> {
         let view = photos.read(cx);
-
-        if !matches!(view.page, Page::List) {
-            return None;
-        }
 
         let buttons = [Layout::All, Layout::ByCollection].map(|layout| {
             let (icon, key) = match layout {
@@ -97,6 +92,48 @@ impl PhotosView {
                 })
         });
 
-        Some(h_flex().gap_1().pr_3().children(buttons))
+        let searching = view.search.is_some();
+        let label = view.text(if searching {
+            "close_search"
+        } else {
+            "search_photos"
+        });
+        let photos = photos.clone();
+        let toggle = Button::new("toggle-photo-search")
+            .ghost()
+            .small()
+            .icon(DesktopIcon::Search)
+            .selected(searching)
+            .toggled(searching)
+            .accessibility_label(label.clone())
+            .tooltip(label)
+            .on_click(move |_, window, cx| {
+                photos.update(cx, |view, cx| {
+                    if view.search.is_some() {
+                        view.close_search(cx);
+                    } else {
+                        view.focus_search(window, cx);
+                    }
+                })
+            });
+
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .ml_2()
+            .gap_1()
+            .pr_3()
+            .children(view.search.as_ref().map(|field| {
+                Input::new(field)
+                    .id("photo-search")
+                    .small()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(288.))
+                    .aria_label(view.text("search_photos"))
+            }))
+            .child(toggle)
+            .children(buttons)
     }
 }

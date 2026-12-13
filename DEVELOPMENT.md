@@ -233,6 +233,12 @@ adjusts as you resize the window or toggle the sidebar.
 Each card shows its catalog tags and a preview. Long filenames keep their
 beginning and end; hover over the filename for the full name.
 
+Press **Cmd+F** or click the search icon to filter the current grid. Search
+matches letters in order, even when they aren't adjacent, in titles, filenames,
+IDs, descriptions, tags and collection names. It works offline. Switch layouts
+or open a photo and go Back without losing the query. Press **Escape** to
+clear and close search.
+
 Cards and photo details share the same small image. While it downloads, you
 see a blurred preview if the catalog has one. If the download fails, choose
 **Reload** to try just that photo again. You can still open the photo and read
