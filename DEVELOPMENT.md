@@ -97,6 +97,8 @@ cargo build -p cli-victorhqc-com
 ./target/debug/cli-victorhqc-com collection list
 ./target/debug/cli-victorhqc-com collection create \
   --title "Travel Photos" --slug travel-photos --source-tag travel --position 1
+./target/debug/cli-victorhqc-com collection edit --slug travel-photos --title "Journeys"
+./target/debug/cli-victorhqc-com collection edit --slug travel-photos --source-tag postcards
 ./target/debug/cli-victorhqc-com collection reorder --slug travel-photos --position 0
 ./target/debug/cli-victorhqc-com collection set-landing --slug travel-photos
 ```
@@ -106,6 +108,13 @@ cargo build -p cli-victorhqc-com
 the current collection count inserts last. An occupied position shifts the
 collection at that position and all later collections one place. The landing
 collection does not change.
+
+`collection edit` takes `--title`, `--source-tag`, or both. `--slug` identifies
+the collection and cannot change its URL. A title-only edit preserves even a
+missing or deleted source. A replacement source must be active; it selects
+photos without retagging them. If the change would remove the last homepage
+landscape, the command fails without saving either field. Pass
+`--allow-empty-homepage` to acknowledge that change. The command never prompts.
 
 `collection reorder` moves an existing collection to its final position. Use
 `0` for the first position and the collection count minus `1` for the last.
@@ -170,7 +179,10 @@ directly with your own environment or `.env`.
 5. Right-click a row and choose **Set as landing collection** to change which
    collection supplies the homepage photos. Cancel the warning to keep the
    current collection, or continue to allow a homepage without landscapes.
-6. Run `collection list` with the CLI to read the same catalog.
+6. Right-click a row and choose **Edit** to rename it or search for a new
+   source tag. Check the photo count, then click **Save** or press Cmd+S.
+   **Cancel** discards the draft.
+7. Run `collection list` with the CLI to read the same catalog.
 
 Collection edits do not use S3. The app does not publish the catalog.
 
@@ -181,8 +193,8 @@ translations are in `desktop/locales/collections.yml`.
 Run the macOS collection tests from the repository root. The integration tests
 use a temporary SQLite catalog and the separately built CLI binary.
 
-The create and drag tests run the app with no AWS environment variables and a
-temporary home directory. The tests use `/usr/bin/cc` to build a guard that
+The create, rename and drag tests run the app with a temporary home directory
+and no AWS environment variables. They use `/usr/bin/cc` to build a guard that
 blocks IP sockets and subprocess launches. The tests fail on an attempt even
 if both clients show the expected order.
 

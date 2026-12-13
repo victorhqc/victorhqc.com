@@ -6,7 +6,7 @@ use serde::Serialize;
 use snafu::prelude::*;
 use sqlx::{Connection, FromRow, SqliteConnection};
 
-#[derive(Debug, FromRow, Serialize)]
+#[derive(Clone, Debug, FromRow, Serialize)]
 pub struct Collection {
     pub slug: String,
     pub title: String,
@@ -30,7 +30,9 @@ impl HomepageCoverage {
         .fetch_one(&mut *conn)
         .await
         .context(LandingSnafu)?;
+
         let members = landing.members(conn, None).await?;
+
         Ok(Self {
             slug: landing.slug,
             empty: members.is_empty(),
@@ -45,6 +47,20 @@ impl HomepageCoverage {
     pub fn requires_confirmation(&self, proposed: &Self) -> bool {
         (self.slug != proposed.slug && proposed.empty)
             || (!self.landscapes.is_empty() && proposed.landscapes.is_empty())
+    }
+
+    async fn check_change(
+        &self,
+        conn: &mut SqliteConnection,
+        allow_empty_homepage: bool,
+    ) -> Result<(), Error> {
+        let proposed = Self::read(conn).await?;
+        ensure!(
+            allow_empty_homepage || !self.requires_confirmation(&proposed),
+            HomepageConfirmationSnafu
+        );
+
+        Ok(())
     }
 
     pub fn loses_last_landscape(&self, id: &str, proposed_membership: Option<Orientation>) -> bool {
@@ -86,16 +102,12 @@ impl Collection {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .context(CreateSnafu)?;
-        let tag = Tag::find_by_name(&mut tx, source_tag)
-            .await
-            .map_err(|source| match source {
-                tag::db::Error::TagsNotFound { name } => Error::InactiveSourceTag { name },
-                source => Error::SourceTag { source },
-            })?;
+        let tag = active_source(&mut tx, source_tag).await?;
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM collections")
             .fetch_one(&mut *tx)
             .await
             .context(CreateSnafu)?;
+
         let navigation_position = navigation_position.unwrap_or(count);
         ensure!(
             (0..=count).contains(&navigation_position),
@@ -129,6 +141,60 @@ impl Collection {
         tx.commit().await.context(CreateSnafu)
     }
 
+    pub async fn edit(
+        conn: &mut SqliteConnection,
+        slug: &str,
+        title: Option<&str>,
+        source_tag: Option<&str>,
+        allow_empty_homepage: bool,
+    ) -> Result<(), Error> {
+        let title = title.map(str::trim);
+        ensure!(
+            title != Some("") && (title.is_some() || source_tag.is_some()),
+            InvalidTitleSnafu
+        );
+
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .context(EditSnafu)?;
+        let mut before = None;
+
+        if let Some(name) = source_tag {
+            active_source(&mut tx, name).await?;
+
+            let landing: bool =
+                sqlx::query_scalar("SELECT is_landing FROM collections WHERE slug = ?")
+                    .bind(slug)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .context(EditSnafu)?
+                    .context(SlugNotFoundSnafu { slug })?;
+
+            if landing {
+                before = Some(HomepageCoverage::read(&mut tx).await?);
+            }
+        }
+
+        let updated = sqlx::query(
+            "UPDATE collections SET title = COALESCE(?, title),
+             source_tag = COALESCE(?, source_tag) WHERE slug = ?",
+        )
+        .bind(title)
+        .bind(source_tag)
+        .bind(slug)
+        .execute(&mut *tx)
+        .await
+        .context(EditSnafu)?;
+
+        ensure!(updated.rows_affected() == 1, SlugNotFoundSnafu { slug });
+
+        if let Some(before) = before {
+            before.check_change(&mut tx, allow_empty_homepage).await?;
+        }
+        tx.commit().await.context(EditSnafu)
+    }
+
     pub async fn reorder(
         conn: &mut SqliteConnection,
         slug: &str,
@@ -138,6 +204,7 @@ impl Collection {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .context(ReorderSnafu)?;
+
         let (current, count): (i64, i64) = sqlx::query_as(
             "SELECT navigation_position, (SELECT COUNT(*) FROM collections)
              FROM collections WHERE slug = ?",
@@ -191,24 +258,26 @@ impl Collection {
             .await
             .context(LandingSnafu)?;
         let before = HomepageCoverage::read(&mut tx).await?;
+
         if before.slug == slug {
             return Ok(());
         }
+
         sqlx::query("UPDATE collections SET is_landing = FALSE WHERE is_landing")
             .execute(&mut *tx)
             .await
             .context(LandingSnafu)?;
+
         let assigned = sqlx::query("UPDATE collections SET is_landing = TRUE WHERE slug = ?")
             .bind(slug)
             .execute(&mut *tx)
             .await
             .context(LandingSnafu)?;
+
         ensure!(assigned.rows_affected() == 1, SlugNotFoundSnafu { slug });
-        let proposed = HomepageCoverage::read(&mut tx).await?;
-        ensure!(
-            allow_empty_homepage || !before.requires_confirmation(&proposed),
-            HomepageConfirmationSnafu
-        );
+
+        before.check_change(&mut tx, allow_empty_homepage).await?;
+
         tx.commit().await.context(LandingSnafu)
     }
 
@@ -233,11 +302,22 @@ impl Collection {
             Err(tag::db::Error::TagsNotFound { .. }) => return Ok(Vec::new()),
             Err(source) => return Err(Error::SourceTag { source }),
         };
+
         let members = Photo::find_by_tag_ids(conn, &vec![tag.id], max_results, None)
             .await
             .context(MembersSnafu)?;
+
         Ok(members.into_iter().map(|(_, photo)| photo).collect())
     }
+}
+
+async fn active_source(conn: &mut SqliteConnection, name: &str) -> Result<Tag, Error> {
+    Tag::find_by_name(conn, name)
+        .await
+        .map_err(|source| match source {
+            tag::db::Error::TagsNotFound { name } => Error::InactiveSourceTag { name },
+            source => Error::SourceTag { source },
+        })
 }
 
 async fn set_position(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<(), sqlx::Error> {
@@ -253,6 +333,10 @@ async fn set_position(conn: &mut SqliteConnection, from: i64, to: i64) -> Result
 pub enum Error {
     #[snafu(display("Failed to create collection: {source}"))]
     Create { source: sqlx::Error },
+    #[snafu(display("Failed to edit collection: {source}"))]
+    Edit { source: sqlx::Error },
+    #[snafu(display("Enter a title."))]
+    InvalidTitle,
     #[snafu(display("No active source tag named '{name}'"))]
     InactiveSourceTag { name: String },
     #[snafu(display("Slug '{slug}' is already in use"))]

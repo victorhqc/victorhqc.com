@@ -31,6 +31,20 @@ impl Tag {
             .context(SqlxSnafu)
     }
 
+    pub async fn list_active_with_photo_counts(
+        conn: &mut SqliteConnection,
+    ) -> Result<Vec<(String, i64)>, Error> {
+        sqlx::query_as(
+            "SELECT t.name, COUNT(p.id) FROM tags t
+             LEFT JOIN photo_tags pt ON pt.tag_id = t.id
+             LEFT JOIN photos p ON p.id = pt.photo_id AND p.deleted = FALSE
+             WHERE t.deleted = FALSE GROUP BY t.name ORDER BY t.name",
+        )
+        .fetch_all(conn)
+        .await
+        .context(SqlxSnafu)
+    }
+
     pub async fn find_by_name(conn: &mut SqliteConnection, name: &str) -> Result<Tag, Error> {
         let tags = find_by_names(conn, &[name]).await?;
 

@@ -2,8 +2,10 @@ use gpui_kit::component::Icon;
 
 pub(crate) enum DesktopIcon {
     ArrowLeft,
+    House,
     PanelLeftClose,
     PanelLeftOpen,
+    Pencil,
     Plus,
     LoaderPinwheel,
     RotateCw,
@@ -15,10 +17,12 @@ impl DesktopIcon {
     fn svg(&self) -> &'static [u8] {
         match self {
             DesktopIcon::ArrowLeft => include_bytes!("../../assets/icons/arrow-left.svg"),
+            DesktopIcon::House => include_bytes!("../../assets/icons/house.svg"),
             DesktopIcon::PanelLeftClose => {
                 include_bytes!("../../assets/icons/panel-left-close.svg")
             }
             DesktopIcon::PanelLeftOpen => include_bytes!("../../assets/icons/panel-left-open.svg"),
+            DesktopIcon::Pencil => include_bytes!("../../assets/icons/pencil.svg"),
             DesktopIcon::Plus => include_bytes!("../../assets/icons/plus.svg"),
             DesktopIcon::LoaderPinwheel => include_bytes!("../../assets/icons/loader-pinwheel.svg"),
             DesktopIcon::RotateCw => include_bytes!("../../assets/icons/rotate-cw.svg"),
@@ -44,8 +48,10 @@ mod tests {
         let renderer = cx.update(|cx| cx.svg_renderer());
         let icons = [
             DesktopIcon::ArrowLeft,
+            DesktopIcon::House,
             DesktopIcon::PanelLeftClose,
             DesktopIcon::PanelLeftOpen,
+            DesktopIcon::Pencil,
             DesktopIcon::Plus,
             DesktopIcon::LoaderPinwheel,
             DesktopIcon::RotateCw,

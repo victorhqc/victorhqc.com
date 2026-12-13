@@ -91,6 +91,129 @@ impl Catalog {
         assert!(output.stderr.is_empty(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
     }
+
+    async fn tags(&self) -> Vec<(String, String, bool)> {
+        sqlx::query_as("SELECT id, name, deleted FROM tags ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn photo_tags(&self) -> Vec<(String, String, String)> {
+        sqlx::query_as("SELECT id, tag_id, photo_id FROM photo_tags ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn rename_without_changing_membership() {
+    let catalog = Catalog::new().await;
+    assert!(
+        catalog
+            .create("Travel", "trips", "travel", "1")
+            .status
+            .success()
+    );
+    let mut expected = catalog.list();
+    let edit = catalog.command(&[
+        "collection",
+        "edit",
+        "--slug",
+        "trips",
+        "--title",
+        "Journeys",
+    ]);
+    assert_no_s3_contact("edit", edit).await;
+    expected[1]["title"] = json!("Journeys");
+    assert_eq!(catalog.list(), expected);
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    let rows = core_victorhqc_com::models::collection::Collection::list(&mut conn)
+        .await
+        .unwrap();
+    let photos = rows[1].members(&mut conn, None).await.unwrap();
+    assert_eq!(
+        photos
+            .iter()
+            .map(|photo| photo.id.as_str())
+            .collect::<Vec<_>>(),
+        ["photo-1"]
+    );
+}
+
+#[tokio::test]
+async fn apply_the_same_rules_from_the_cli_reject_invalid_edits_atomically() {
+    let catalog = Catalog::new().await;
+    let collections = catalog.list();
+    let tags = catalog.tags().await;
+    let photo_tags = catalog.photo_tags().await;
+    let slug = collections[0]["slug"].as_str().unwrap();
+    for (args, message) in [
+        (&["--title", "  "][..], "Enter a title"),
+        (
+            &["--title", "New", "--source-tag", "missing"],
+            "No active source tag",
+        ),
+        (
+            &["--title", "New", "--source-tag", "retired"],
+            "No active source tag",
+        ),
+        (
+            &["--title", "New", "--new-slug", "other"],
+            "unexpected argument",
+        ),
+        (&[], "--title"),
+    ] {
+        let output = catalog
+            .command(&["collection", "edit", "--slug", slug])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+        assert_eq!(catalog.list(), collections, "{args:?}");
+        assert_eq!(catalog.tags().await, tags, "{args:?}");
+        assert_eq!(catalog.photo_tags().await, photo_tags, "{args:?}");
+    }
+}
+
+#[tokio::test]
+async fn apply_the_same_rules_from_the_cli_before_losing_homepage_coverage() {
+    let catalog = Catalog::new().await;
+    sqlx::raw_sql(
+        "UPDATE collections SET source_tag = 'travel';
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('empty', 'empty', 0, 0);",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+    let mut expected = catalog.list();
+    let slug = expected[0]["slug"].as_str().unwrap();
+    let mut edit = catalog.command(&[
+        "collection",
+        "edit",
+        "--slug",
+        slug,
+        "--source-tag",
+        "empty",
+    ]);
+    let refused = edit.output().unwrap();
+    support::assert_homepage_refusal(&refused);
+    assert!(refused.stdout.is_empty());
+    assert_eq!(catalog.list(), expected);
+    let confirmed = edit.arg("--allow-empty-homepage").output().unwrap();
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    expected[0]["source_tag"] = json!("empty");
+    assert_eq!(catalog.list(), expected);
+    let links: Vec<(String, String)> = sqlx::query_as("SELECT tag_id, photo_id FROM photo_tags")
+        .fetch_all(&catalog.pool)
+        .await
+        .unwrap();
+    assert_eq!(links, [("tag-travel".into(), "photo-1".into())]);
 }
 
 #[tokio::test]
@@ -317,13 +440,8 @@ async fn assert_create_rejected(slug: &str, tag: &str, position: &str, message: 
         "{output:?}"
     );
     assert_eq!(catalog.list(), before);
-    let photo_tags: Vec<(String, String, String)> =
-        sqlx::query_as("SELECT id, tag_id, photo_id FROM photo_tags")
-            .fetch_all(&catalog.pool)
-            .await
-            .unwrap();
     assert_eq!(
-        photo_tags,
+        catalog.photo_tags().await,
         [("link-1".into(), "tag-travel".into(), "photo-1".into())]
     );
     catalog.pool.close().await;

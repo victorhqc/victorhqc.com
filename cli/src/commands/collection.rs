@@ -15,6 +15,18 @@ pub enum Command {
         #[arg(long, allow_negative_numbers = true)]
         position: i64,
     },
+    /// Edit a collection without changing its URL.
+    Edit {
+        #[arg(long)]
+        slug: String,
+        #[arg(long, required_unless_present = "source_tag")]
+        title: Option<String>,
+        #[arg(long)]
+        source_tag: Option<String>,
+        /// Confirm that the homepage can be left without landscape photos.
+        #[arg(long)]
+        allow_empty_homepage: bool,
+    },
     /// List collections in navigation order as JSON.
     List,
     /// Choose the homepage collection without changing navigation order.
@@ -46,6 +58,21 @@ pub async fn run(
             source_tag,
             position,
         } => Collection::create(conn, &title, &slug, &source_tag, position).await?,
+        Command::Edit {
+            slug,
+            title,
+            source_tag,
+            allow_empty_homepage,
+        } => {
+            Collection::edit(
+                conn,
+                &slug,
+                title.as_deref(),
+                source_tag.as_deref(),
+                allow_empty_homepage,
+            )
+            .await?
+        }
         Command::List => println!("{}", serde_json::to_string(&Collection::list(conn).await?)?),
         Command::SetLanding {
             slug,

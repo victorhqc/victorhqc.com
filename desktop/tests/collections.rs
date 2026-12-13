@@ -104,6 +104,28 @@ impl Catalog {
         serde_json::from_slice(&self.cli(&["collection", "list"])).unwrap()
     }
 
+    fn member_ids(&self, slug: &str) -> Vec<String> {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut conn = SqliteConnection::connect(&self.db_url).await.unwrap();
+            let collections = Collection::list(&mut conn).await.unwrap();
+            let collection = collections.iter().find(|row| row.slug == slug).unwrap();
+            let photos = collection.members(&mut conn, None).await.unwrap();
+            let mut ids: Vec<_> = photos.into_iter().map(|photo| photo.id).collect();
+            ids.sort_unstable();
+            ids
+        })
+    }
+
+    fn photo_tags(&self) -> Vec<(String, String, String)> {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut conn = SqliteConnection::connect(&self.db_url).await.unwrap();
+            sqlx::query_as("SELECT id, tag_id, photo_id FROM photo_tags ORDER BY id")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap()
+        })
+    }
+
     fn snapshot(&self) -> Value {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let mut connection = SqliteConnection::connect(&self.db_url).await.unwrap();
@@ -617,6 +639,10 @@ async fn drag_a_collection_into_place(cx: &mut TestAppContext) {
 }
 
 fn choose_landing(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str) {
+    choose_action(handle, cx, 2, label);
+}
+
+fn choose_action(handle: AnyWindowHandle, cx: &mut TestAppContext, index: usize, label: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.right_click("collection-street", cx);
     })
@@ -625,10 +651,424 @@ fn choose_landing(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str)
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let mut menu = window.within("popup-menu");
-        assert_eq!(menu.find(0usize).label(), Some(label));
-        menu.click(0usize, cx);
+        assert_eq!(menu.find(index).label(), Some(label));
+        menu.click(index, cx);
     })
     .unwrap();
+}
+
+async fn choose_edit(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str) {
+    choose_action(handle, cx, 0, label);
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("save-collection").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn preview_a_new_source_uses_current_members_when_opening_edit(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let handle = catalog.open("en", cx).await;
+    catalog.seed(
+        "INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('view', 'View', 'view.jpg', 'JPEG', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link', 'city', 'view');",
+    );
+    choose_edit(handle, cx, "Edit").await;
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find("member-count").value(), Some("Photos: 1"));
+        assert_eq!(window.find("source-tag").value(), Some("street"));
+    })
+    .unwrap();
+}
+
+async fn draft_edit_with_travel_source(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    title: &str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.click("title", cx);
+        window.press("cmd-a", cx);
+        window.input(title, cx);
+        window.within("source-tag").click("input", cx);
+        window.click("tag-option-travel", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        window.find("source-tag").value() == Some("travel")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn rename_without_repairing_an_unavailable_source_rejects_a_missing_replacement(
+    cx: &mut TestAppContext,
+) {
+    let catalog = Catalog::new();
+    let before = catalog.snapshot();
+    let handle = catalog.open("en", cx).await;
+    choose_edit(handle, cx, "Edit").await;
+    draft_edit_with_travel_source(handle, cx, "Journeys").await;
+    catalog.seed("DELETE FROM tags WHERE name = 'travel'");
+    cx.update_window(handle, |_, window, cx| window.click("save-collection", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("catalog-error").is_some() || window.try_find("save-collection").is_none()
+    })
+    .await;
+    assert_eq!(catalog.snapshot(), before);
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find("catalog-error").value(),
+            Some("This source tag is no longer active.")
+        );
+        assert_eq!(window.find("title").value(), Some("Journeys"));
+        assert_eq!(window.find("source-tag").value(), Some("travel"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn protect_a_draft_on_save_failure_retry_and_cancel(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let mut expected = catalog.snapshot();
+    let handle = catalog.open("es-MX", cx).await;
+    choose_edit(handle, cx, "Editar").await;
+    draft_edit_with_travel_source(handle, cx, "  ").await;
+    for (title, error) in [
+        ("  ", "Escribe un título."),
+        ("Viajes", "Esta etiqueta de origen ya no está activa."),
+    ] {
+        cx.update_window(handle, |_, window, cx| window.click("save-collection", cx))
+            .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            window.try_find("catalog-error").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find("catalog-error").value(), Some(error));
+            assert_eq!(window.find("source-tag").value(), Some("travel"));
+            assert_eq!(window.find("title").value(), Some(title));
+            window.click("title", cx);
+            window.press("cmd-a", cx);
+            window.input("Viajes", cx);
+        })
+        .unwrap();
+        assert_eq!(catalog.snapshot(), expected);
+        catalog.seed("UPDATE tags SET deleted = TRUE WHERE name = 'travel'");
+    }
+    catalog.seed("UPDATE tags SET deleted = FALSE WHERE name = 'travel'");
+    cx.update_window(handle, |_, window, cx| window.press("cmd-s", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("collection-street").is_some()
+    })
+    .await;
+    expected[1]["title"] = json!("Viajes");
+    expected[1]["source_tag"] = json!("travel");
+    assert_eq!(catalog.snapshot(), expected);
+    choose_edit(handle, cx, "Editar").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("title", cx);
+        window.input("!", cx);
+        window.click("cancel-collection", cx);
+        assert!(window.try_find("save-collection").is_none());
+        assert_eq!(window.find("collection-street").value(), Some("1. Viajes"));
+    })
+    .unwrap();
+    assert_eq!(catalog.snapshot(), expected);
+}
+
+#[gpui_kit::test]
+async fn protect_a_draft_when_navigating_away(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let before = catalog.snapshot();
+    let handle = catalog.open("en", cx).await;
+    choose_edit(handle, cx, "Edit").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("title", cx);
+        window.press("cmd-a", cx);
+        window.input("Draft", cx);
+    })
+    .unwrap();
+    for answer in ["Stay", "Discard"] {
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find("title").value(), Some("Draft"));
+            window.click("0-1", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "Discard unsaved collection changes?"
+        );
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("heading").value(), Some("Photos"));
+        window.click("0-0", cx);
+        assert!(window.try_find("save-collection").is_none());
+        assert_eq!(window.find("collection-street").value(), Some("1. Street"));
+    })
+    .unwrap();
+    assert_eq!(catalog.snapshot(), before);
+}
+
+#[gpui_kit::test]
+async fn apply_the_same_rules_from_the_cli_when_editing_the_landing_source(
+    cx: &mut TestAppContext,
+) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "UPDATE collections SET is_landing = FALSE;
+         UPDATE collections SET is_landing = TRUE WHERE slug = 'street';
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('view', 'View', 'view.jpg', 'JPEG', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link', 'city', 'view');",
+    );
+    let before = catalog.snapshot();
+    let handle = catalog.open("en", cx).await;
+    choose_edit(handle, cx, "Edit").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.within("source-tag").click("input", cx);
+        window.click("tag-option-travel", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        window.find("member-count").value() == Some("Photos: 0")
+    })
+    .await;
+    let prompts = cx.clone();
+    for answer in ["Cancel", "Continue"] {
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find("source-tag").value(), Some("travel"));
+            window.click("save-collection", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            assert!(window.try_find("catalog-error").is_none());
+            prompts.has_pending_prompt()
+        })
+        .await;
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "The homepage will have no landscape photos."
+        );
+        assert_eq!(catalog.snapshot(), before);
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+    }
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("collection-street").is_some()
+    })
+    .await;
+    let mut expected = before;
+    expected[1]["source_tag"] = json!("travel");
+    assert_eq!(catalog.snapshot(), expected);
+}
+
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn preview_a_new_source(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, deleted)
+         VALUES ('view', 'View', 'view.jpg', 'JPEG', 0, 0, FALSE),
+                ('trip', 'Trip', 'trip.jpg', 'JPEG', 0, 0, FALSE),
+                ('coast', 'Coast', 'coast.jpg', 'JPEG', 0, 0, FALSE),
+                ('gone', 'Gone', 'gone.jpg', 'JPEG', 0, 0, TRUE);
+         INSERT INTO photo_tags (id, tag_id, photo_id)
+         VALUES ('a', 'tag-travel', 'trip'), ('b', 'tag-travel', 'gone'),
+                ('c', 'tag-travel', 'coast'), ('d', 'city', 'view');",
+    );
+    let mut expected = catalog.list();
+    let members = catalog.member_ids("street");
+    assert_eq!(members, ["view"]);
+    let photo_tags = catalog.photo_tags();
+    let handle = catalog.open("en", cx).await;
+    cx.update_window(handle, |_, window, cx| window.click("0-1", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("photo-trip").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(
+            window
+                .within("photo-trip")
+                .find("collection-warning")
+                .visible()
+        );
+        window.click("0-0", cx);
+    })
+    .unwrap();
+    choose_edit(handle, cx, "Edit").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("member-count").value(), Some("Photos: 1"));
+        window.within("source-tag").click("input", cx);
+        assert!(window.try_find("tag-option-retired").is_none());
+        window.input("trv", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        window.try_find("tag-option-street").is_none()
+            && window.try_find("tag-option-travel").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("tag-option-travel", cx)
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(2), |window, _| {
+        window.find("member-count").value() == Some("Photos: 2")
+    })
+    .await;
+    assert_eq!(catalog.list(), expected);
+    assert_eq!(catalog.member_ids("street"), members);
+    assert_eq!(catalog.photo_tags(), photo_tags);
+    cx.update_window(handle, |_, window, cx| window.press("cmd-s", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("collection-street").is_some()
+    })
+    .await;
+    expected[1]["source_tag"] = json!("travel");
+    assert_eq!(catalog.list(), expected);
+    assert_eq!(catalog.member_ids("street"), ["coast", "trip"]);
+    assert_eq!(catalog.photo_tags(), photo_tags);
+    cx.update_window(handle, |_, window, cx| {
+        window.click("0-1", cx);
+        assert!(window.find("photo-trip").visible());
+        assert!(
+            window
+                .within("photo-trip")
+                .try_find("collection-warning")
+                .is_none()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn rename_without_changing_membership(cx: &mut TestAppContext) {
+    if let Some(db_url) = guarded_catalog_url() {
+        rename_in_app(db_url, cx).await;
+        return;
+    }
+    let catalog = Catalog::new();
+    catalog.seed(
+        "UPDATE collections SET source_tag = 'travel' WHERE slug = 'street';
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('trip', 'Trip', 'trip.jpg', 'JPEG', 0, 0),
+                ('other', 'Other', 'other.jpg', 'JPEG', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link', 'tag-travel', 'trip');",
+    );
+    let mut expected = catalog.list();
+    let members = catalog.member_ids("street");
+    assert_eq!(members, ["trip"]);
+    let stderr = run_guarded(&catalog, "rename_without_changing_membership");
+    assert!(!stderr.contains(PUBLICATION_ATTEMPT), "{stderr}");
+    expected[1]["title"] = json!("Journeys");
+    assert_eq!(catalog.list(), expected);
+    assert_eq!(catalog.member_ids("street"), members);
+    catalog.cli(&[
+        "collection",
+        "edit",
+        "--slug",
+        "street",
+        "--title",
+        "Abroad",
+    ]);
+    let reopened = catalog.open("en", cx).await;
+    cx.update_window(reopened, |_, window, _| {
+        assert_eq!(window.find("collection-street").value(), Some("1. Abroad"));
+    })
+    .unwrap();
+}
+
+async fn rename_in_app(db_url: String, cx: &mut TestAppContext) {
+    let handle = open_catalog(db_url, "en", cx).await;
+    choose_edit(handle, cx, "Edit").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("title").value(), Some("Street"));
+        assert_eq!(window.find("source-tag").value(), Some("travel"));
+        assert_eq!(window.find("readonly-slug").value(), Some("/street"));
+        assert!(window.try_find("slug").is_none());
+        window.click("title", cx);
+        window.press("cmd-a", cx);
+        window.input("Journeys", cx);
+        window.click("save-collection", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window
+            .try_find("collection-street")
+            .is_some_and(|row| row.value() == Some("1. Journeys"))
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn rename_without_repairing_an_unavailable_source(cx: &mut TestAppContext) {
+    for source in ["street", "retired"] {
+        let catalog = Catalog::new();
+        catalog.seed(&format!(
+            "UPDATE collections SET source_tag = '{source}' WHERE slug = 'street'"
+        ));
+        let mut expected = catalog.list();
+        let handle = catalog.open("es-MX", cx).await;
+        choose_edit(handle, cx, "Editar").await;
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(
+                window.find("source-tag").value(),
+                Some(format!("{source} (no disponible)").as_str())
+            );
+            assert_eq!(window.find("member-count").value(), Some("Fotos: 0"));
+            window.within("source-tag").click("input", cx);
+            assert!(window.try_find(format!("tag-option-{source}")).is_none());
+            window.press("escape", cx);
+            window.click("title", cx);
+            window.press("cmd-a", cx);
+            window.input("Calles", cx);
+            window.press("cmd-s", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            window
+                .try_find("collection-street")
+                .is_some_and(|row| row.value() == Some("1. Calles"))
+        })
+        .await;
+        expected[1]["title"] = json!("Calles");
+        assert_eq!(catalog.list(), expected);
+        catalog.cli(&[
+            "collection",
+            "edit",
+            "--slug",
+            "street",
+            "--title",
+            "Streets",
+        ]);
+        expected[1]["title"] = json!("Streets");
+        assert_eq!(catalog.list(), expected);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut conn = SqliteConnection::connect(&catalog.db_url).await.unwrap();
+            let tags: Vec<(String, bool)> =
+                sqlx::query_as("SELECT name, deleted FROM tags ORDER BY name")
+                    .fetch_all(&mut conn)
+                    .await
+                    .unwrap();
+            assert_eq!(tags, [("retired".into(), true), ("travel".into(), false)]);
+            let rows = Collection::list(&mut conn).await.unwrap();
+            assert!(rows[1].members(&mut conn, None).await.unwrap().is_empty());
+        });
+    }
 }
 
 #[gpui_kit::test]
