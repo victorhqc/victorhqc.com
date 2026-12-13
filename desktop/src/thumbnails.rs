@@ -1,9 +1,9 @@
+mod cache;
+
 use crate::{app::io_runtime, components::DesktopIcon};
+use cache::Cache;
 use core_victorhqc_com::{
-    aws::{
-        S3,
-        image_size::{ImageSize, ImageType},
-    },
+    aws::{S3, image_size::ImageVariant},
     models::photo::{Orientation, Photo},
 };
 use gpui_kit::{
@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use image::{Frame, ImageFormat, RgbaImage};
 use rust_i18n::t;
+use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -32,7 +33,9 @@ pub(crate) struct Thumbnails {
 
 struct Storage {
     bucket: String,
+    endpoint: String,
     client: OnceCell<S3>,
+    cache: Option<Cache>,
 }
 
 pub(crate) struct Preview {
@@ -67,6 +70,10 @@ impl Thumbnails {
             .filter(|bucket| !bucket.trim().is_empty())
             .map(|bucket| {
                 Arc::new(Storage {
+                    cache: Cache::configured(),
+                    endpoint: std::env::var("AWS_ENDPOINT_URL_S3")
+                        .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+                        .unwrap_or_default(),
                     bucket,
                     client: OnceCell::new(),
                 })
@@ -81,6 +88,7 @@ impl Thumbnails {
     pub(crate) fn preview(
         &self,
         photo: &Photo,
+        digest: Option<&[u8]>,
         fit: ObjectFit,
         window: &mut Window,
         cx: &mut App,
@@ -100,7 +108,7 @@ impl Thumbnails {
                 .id(id)
                 .test_support()
         };
-        let (loading, reload) = if let Some(request) = self.request(photo) {
+        let (loading, reload) = if let Some(request) = self.request(photo, digest) {
             match window.use_asset::<Thumbnail>(&request, cx) {
                 Some(Some(image)) => {
                     self.drop_local(photo, window);
@@ -148,9 +156,15 @@ impl Thumbnails {
         }
     }
 
-    pub(crate) fn invalidate(&self, photo: &Photo, window: &mut Window, cx: &mut App) {
+    pub(crate) fn invalidate(
+        &self,
+        photo: &Photo,
+        digest: Option<&[u8]>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         self.drop_local(photo, window);
-        let Some(request) = self.request(photo) else {
+        let Some(request) = self.request(photo, digest) else {
             return;
         };
         if let Some(Some(image)) = window.get_asset::<Thumbnail>(&request, cx) {
@@ -159,10 +173,11 @@ impl Thumbnails {
         cx.remove_asset::<Thumbnail>(&request);
     }
 
-    fn request(&self, photo: &Photo) -> Option<ThumbnailRequest> {
+    fn request(&self, photo: &Photo, digest: Option<&[u8]>) -> Option<ThumbnailRequest> {
         Some(ThumbnailRequest {
             storage: self.storage.clone()?,
             photo: photo.clone(),
+            digest: digest.map(<[u8]>::to_vec),
         })
     }
 }
@@ -170,13 +185,16 @@ impl Thumbnails {
 #[derive(Clone)]
 struct ThumbnailRequest {
     photo: Photo,
+    digest: Option<Vec<u8>>,
     storage: Arc<Storage>,
 }
 
 impl Hash for ThumbnailRequest {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.storage.bucket.hash(state);
+        self.storage.endpoint.hash(state);
         self.photo.hash(state);
+        self.digest.hash(state);
     }
 }
 
@@ -191,14 +209,27 @@ impl Asset for Thumbnail {
         _: &mut App,
     ) -> impl Future<Output = Self::Output> + Send + 'static {
         let task = io_runtime().spawn(async move {
+            let storage = &source.storage;
+            if let Some(cache) = &storage.cache {
+                let path = cache.path(&source);
+                let digest = source.digest.clone();
+                let cache = cache.clone();
+                let cached = tokio::task::spawn_blocking(move || {
+                    decode_sm(&cache.read(&path)?, digest.as_deref())
+                })
+                .await;
+                if let Ok(Some(image)) = cached {
+                    return Some(image);
+                }
+            }
             let bytes = timeout(Duration::from_secs(30), async {
-                let storage = &source.storage;
                 let client = storage
                     .client
                     .get_or_init(|| S3::new(&storage.bucket))
                     .await;
+                let variant = ImageVariant::SM_JPEG;
                 let object = client
-                    .download_from_aws_s3((&source.photo, &ImageSize::Sm, &ImageType::Jpeg))
+                    .download_from_aws_s3((&source.photo, &variant.size, &variant.kind))
                     .await
                     .ok()?;
                 Some(object.body.collect().await.ok()?.into_bytes())
@@ -206,11 +237,27 @@ impl Asset for Thumbnail {
             .await
             .ok()??;
 
-            let image = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).ok()?;
-            Some(render_image(image.thumbnail(512, 512).into_rgba8()))
+            tokio::task::spawn_blocking(move || {
+                let image = decode_sm(&bytes, source.digest.as_deref())?;
+                if let Some(cache) = &source.storage.cache {
+                    let _ = cache.store(&cache.path(&source), &bytes);
+                }
+                Some(image)
+            })
+            .await
+            .ok()
+            .flatten()
         });
         async move { task.await.ok().flatten() }
     }
+}
+
+fn decode_sm(bytes: &[u8], digest: Option<&[u8]>) -> Option<Arc<RenderImage>> {
+    if digest.is_some_and(|expected| expected != &Sha256::digest(bytes)[..]) {
+        return None;
+    }
+    let image = image::load_from_memory_with_format(bytes, ImageFormat::Jpeg).ok()?;
+    Some(render_image(image.thumbnail(512, 512).into_rgba8()))
 }
 
 fn decode_preview(hash: &str, orientation: Orientation) -> Option<Arc<RenderImage>> {

@@ -21,6 +21,7 @@ use fuji::{
 };
 use futures::future::join_all;
 use itertools::Itertools;
+use sha2::{Digest, Sha256};
 use snafu::prelude::*;
 use sqlx::{SqliteConnection, SqlitePool};
 use std::path::{Path, PathBuf};
@@ -134,7 +135,12 @@ async fn transfer_and_record(
 ) -> Result<(), Error> {
     let measurements: Vec<_> = variants
         .iter()
-        .map(|output| (output.variant.clone(), VariantMeasurements::from(output)))
+        .map(|output| {
+            let variant = &output.variant;
+            let sha256 = (*variant == ImageVariant::SM_JPEG)
+                .then(|| Sha256::digest(output.bytes()).to_vec());
+            (variant.clone(), VariantMeasurements::from(output), sha256)
+        })
         .collect();
 
     let groups: Vec<Vec<_>> = variants
@@ -159,9 +165,9 @@ async fn transfer_and_record(
     }
     outcome?;
 
-    for (variant, measurement) in measurements {
+    for (variant, measurement, sha256) in measurements {
         photo
-            .save_variant_measurements(conn, &variant, measurement)
+            .save_variant_measurements(conn, &variant, measurement, sha256)
             .await
             .context(RecordSnafu)?;
     }

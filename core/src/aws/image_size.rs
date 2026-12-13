@@ -47,6 +47,11 @@ pub struct ImageVariant {
 }
 
 impl ImageVariant {
+    pub const SM_JPEG: Self = Self {
+        size: ImageSize::Sm,
+        kind: ImageType::Jpeg,
+    };
+
     pub fn expected() -> impl Iterator<Item = Self> {
         ImageSize::iter().flat_map(Self::for_size)
     }

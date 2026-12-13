@@ -206,6 +206,18 @@ see a blurred preview if the catalog has one. If the download fails, choose
 **Reload** to try just that photo again. You can still open the photo and read
 its details offline.
 
+Desktop keeps up to 128 MiB of successfully decoded SM JPEGs in
+`~/Library/Caches/com.victorhqc.desktop/previews-v1`. It evicts the least
+recently used files first. Restart with the same bucket and endpoint configured
+to see cached photos offline. Clearing this directory affects neither the
+catalog nor the originals.
+
+Apply the catalog migrations before updating Desktop and the CLI. Both record
+the SHA-256 of the uploaded SM JPEG with its measurements. Title, description
+and tag edits leave it unchanged. Replacing the image reuses the preview only
+if the SM bytes are identical. Older photos need no backfill: their cached
+previews are separate from digest-verified previews after the first replacement.
+
 Select a photo to see its uncropped preview and the expected JPEG and WebP variants.
 Hover over the short ID to see the full UUID. **Not recorded** means the catalog
 has no measurements for that variant. To record them, choose **Replace photo**

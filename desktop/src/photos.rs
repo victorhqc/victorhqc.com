@@ -6,12 +6,12 @@ mod variants;
 use crate::{app::run_in_background, components::DesktopIcon, thumbnails::Thumbnails};
 use card::PhotoCard;
 use core_victorhqc_com::{
-    aws::S3,
+    aws::{S3, image_size::ImageVariant},
     db::get_pool,
     models::photo::Photo,
     photo::{
         PreparedPhoto,
-        catalog::{CatalogVariant, inspect_photo},
+        catalog::{CatalogVariant, inspect_variants},
         exiftool::read_metadata,
         is_supported_source, prepare_photo,
         upload::{
@@ -55,6 +55,22 @@ enum Page {
 struct PhotoDetail {
     photo: Photo,
     variants: Vec<CatalogVariant>,
+}
+
+impl PhotoDetail {
+    async fn load(conn: &mut SqliteConnection, id: &str) -> gpui_kit::Result<Self> {
+        let photo = Photo::find_by_id(conn, id).await?;
+        let variants = inspect_variants(conn, &photo).await?;
+        Ok(Self { photo, variants })
+    }
+
+    fn sm_digest(&self) -> Option<&[u8]> {
+        self.variants
+            .iter()
+            .find(|entry| entry.variant == ImageVariant::SM_JPEG)?
+            .sha256
+            .as_deref()
+    }
 }
 
 struct Draft {
@@ -242,17 +258,26 @@ impl PhotosView {
         t!(key, locale = self.locale).into_owned().into()
     }
 
-    fn inspect(&mut self, photo: Photo, window: &mut Window, cx: &mut Context<Self>) {
+    fn inspect(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Loading;
         let url = self.db_url.clone();
-        let id = photo.id.clone();
-        let inspect = run_in_background(cx, inspect_variants(url, id));
+        let inspect = run_in_background(cx, async move {
+            let mut conn = SqliteConnection::connect(&url).await?;
+            PhotoDetail::load(&mut conn, &id).await
+        });
 
         cx.spawn_in(window, async move |view, cx| {
             let result = inspect.await;
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
                 view.page = Page::Detail(match result {
-                    Ok(variants) => Ok(PhotoDetail { photo, variants }),
+                    Ok(detail) => {
+                        if let Some(index) = view.invalidate_changed_preview(&detail, window, cx) {
+                            let card = &mut Arc::make_mut(&mut view.photos)[index];
+                            card.photo = detail.photo.clone();
+                            card.sm_digest = detail.sm_digest().map(<[u8]>::to_vec);
+                        }
+                        Ok(detail)
+                    }
                     Err(error) => {
                         eprintln!("{error}");
                         Err(view.text("inspect_failed"))
@@ -425,12 +450,31 @@ impl PhotosView {
             return;
         }
         match &draft.target {
-            DraftTarget::Replace(photo) => self.inspect(photo.clone(), window, cx),
+            DraftTarget::Replace(photo) => self.inspect(photo.id.clone(), window, cx),
             DraftTarget::New { .. } => {
                 self.page = Page::List;
                 cx.notify();
             }
         }
+    }
+
+    fn invalidate_changed_preview(
+        &self,
+        detail: &PhotoDetail,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<usize> {
+        let (index, old) = self
+            .photos
+            .iter()
+            .enumerate()
+            .find(|(_, card)| card.photo.id == detail.photo.id)?;
+        if old.sm_digest.as_deref() == detail.sm_digest() {
+            return None;
+        }
+        self.thumbnails
+            .invalidate(&old.photo, old.sm_digest.as_deref(), window, cx);
+        Some(index)
     }
 
     fn open_uploaded_photo(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -440,12 +484,10 @@ impl PhotosView {
             let result = refresh.await;
             let _ = view.update_in(cx, |view, window, cx| {
                 view.page = Page::Detail(match result {
-                    Ok((photos, photo, variants)) => {
-                        if view.photos.iter().any(|card| card.photo.id == photo.id) {
-                            view.thumbnails.invalidate(&photo, window, cx);
-                        }
+                    Ok((photos, detail)) => {
+                        view.invalidate_changed_preview(&detail, window, cx);
                         view.set_photos(photos);
-                        Ok(PhotoDetail { photo, variants })
+                        Ok(detail)
                     }
                     Err(error) => {
                         eprintln!("{error}");
@@ -634,9 +676,15 @@ impl PhotosView {
                     return content.child(Label::new(self.text("no_photos")));
                 }
                 content.child(self.grid.render(photos, move |card, window, cx| {
-                    let selected = card.photo.clone();
+                    let selected = card.photo.id.clone();
                     let view = view.clone();
-                    let preview = thumbnails.preview(&card.photo, ObjectFit::Cover, window, cx);
+                    let preview = thumbnails.preview(
+                        &card.photo,
+                        card.sm_digest.as_deref(),
+                        ObjectFit::Cover,
+                        window,
+                        cx,
+                    );
                     card.render(preview, cx, move |_, window, cx| {
                         let _ = view.update(cx, |view, cx| {
                             view.inspect(selected.clone(), window, cx);
@@ -658,9 +706,13 @@ impl PhotosView {
             Err(error) => return page.child(self.render_error(error, cx)),
         };
         let replacement = detail.photo.clone();
-        let preview = self
-            .thumbnails
-            .preview(&detail.photo, ObjectFit::Contain, window, cx);
+        let preview = self.thumbnails.preview(
+            &detail.photo,
+            detail.sm_digest(),
+            ObjectFit::Contain,
+            window,
+            cx,
+        );
         page.child(
             h_flex().child(
                 Button::new("replace-photo")
@@ -729,20 +781,14 @@ async fn list_photos(url: String) -> gpui_kit::Result<Vec<PhotoCard>> {
     PhotoCard::load(&mut conn).await
 }
 
-async fn inspect_variants(url: String, id: String) -> gpui_kit::Result<Vec<CatalogVariant>> {
-    let mut conn = SqliteConnection::connect(&url).await?;
-    Ok(inspect_photo(&mut conn, &id).await?)
-}
-
 async fn load_uploaded_photo(
     url: String,
     id: String,
-) -> gpui_kit::Result<(Vec<PhotoCard>, Photo, Vec<CatalogVariant>)> {
+) -> gpui_kit::Result<(Vec<PhotoCard>, PhotoDetail)> {
     let mut conn = SqliteConnection::connect(&url).await?;
     let photos = PhotoCard::load(&mut conn).await?;
-    let photo = Photo::find_by_id(&mut conn, &id).await?;
-    let variants = inspect_photo(&mut conn, &id).await?;
-    Ok((photos, photo, variants))
+    let detail = PhotoDetail::load(&mut conn, &id).await?;
+    Ok((photos, detail))
 }
 
 impl Render for PhotosView {

@@ -31,11 +31,12 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tempfile::TempDir;
 
 const WAIT: Duration = Duration::from_secs(240);
+const TEST_BUCKET: &str = "desktop-photo-test";
 const VARIANTS: [(&str, &str); 8] = [
     ("HdPlus-Jpeg", "HD+ JPEG"),
     ("HdPlus-Webp", "HD+ WebP"),
@@ -82,9 +83,47 @@ impl Catalog {
         );
     }
 
-    fn seed(&self, statements: &str) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+    fn seed_photo_with_fallback(&self) {
+        self.seed_legacy_photo();
+        self.seed("UPDATE photos SET blurhash = '000010' WHERE id = 'photo-1'");
+    }
+
+    fn assert_no_variant_measurements(&self) {
+        let count: i64 = tokio::runtime::Runtime::new().unwrap().block_on(async {
             let pool = SqlitePool::connect(&self.db_url).await.unwrap();
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM photo_variant_measurements WHERE photo_id = 'photo-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        });
+        assert_eq!(count, 0, "preview caching backfilled legacy measurements");
+    }
+
+    fn record_sm(db_url: &str, fixture: &str) {
+        use sha2::{Digest, Sha256};
+
+        let bytes = thumbnail_fixture(fixture).unwrap();
+        let digest = Sha256::digest(&bytes);
+        Self::execute(
+            db_url,
+            &format!(
+                "INSERT OR REPLACE INTO photo_variant_measurements
+             (photo_id, size, format, width, height, byte_count, sha256)
+             VALUES ('photo-1', 'Sm', 'Jpeg', 12, 8, {}, X'{digest:x}')",
+                bytes.len()
+            ),
+        );
+    }
+
+    fn seed(&self, statements: &str) {
+        Self::execute(&self.db_url, statements);
+    }
+
+    fn execute(db_url: &str, statements: &str) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let pool = SqlitePool::connect(db_url).await.unwrap();
             sqlx::raw_sql(statements).execute(&pool).await.unwrap();
             pool.close().await;
         });
@@ -119,6 +158,10 @@ impl Catalog {
     }
 
     fn run_isolated(&self, test: &str, step: &str, endpoint: Option<&str>) {
+        self.run_isolated_with_storage(test, step, endpoint.map(|url| (url, TEST_BUCKET)));
+    }
+
+    fn run_isolated_with_storage(&self, test: &str, step: &str, storage: Option<(&str, &str)>) {
         let home = self.dir.path().canonicalize().unwrap();
         let mut command = Command::new(env::current_exe().unwrap());
         command
@@ -130,11 +173,11 @@ impl Catalog {
             .env("AWS_EC2_METADATA_DISABLED", "true")
             .env("AWS_MAX_ATTEMPTS", "1")
             .env("DESKTOP_TEST_PHOTO_STEP", step);
-        if let Some(endpoint) = endpoint {
+        if let Some((endpoint, bucket)) = storage {
             command
                 .env("AWS_ENDPOINT_URL", endpoint)
                 .env("AWS_ENDPOINT_URL_S3", endpoint)
-                .env("AWS_BUCKET_NAME", "desktop-photo-test")
+                .env("AWS_BUCKET_NAME", bucket)
                 .env("AWS_REGION", "us-east-1")
                 .env("AWS_ACCESS_KEY_ID", "fixture")
                 .env("AWS_SECRET_ACCESS_KEY", "fixture");
@@ -918,25 +961,7 @@ fn recognize_uploaded_photos_and_their_tags() {
             assert_photo_tags(window, "untagged", &[]);
         })
         .unwrap();
-        let fixtures = [
-            ("photo-tagged", "tagged_Sm"),
-            ("photo-untagged", "untagged_Sm"),
-        ];
-        wait_for_recorded(&mut cx, handle, "both rendered thumbnails", |window| {
-            fixtures.iter().all(|(card, _)| {
-                window
-                    .within(*card)
-                    .try_find("thumbnail")
-                    .is_some_and(|image| image.visible())
-            })
-        });
-        cx.update_window(handle, |_, window, _| {
-            for (card, object_key) in fixtures {
-                assert_sm_pixels(&recorder, window, card, object_key);
-            }
-        })
-        .unwrap();
-        return;
+        return assert_both_sm_previews(&recorder, &mut cx, handle);
     }
 
     let catalog = Catalog::new();
@@ -950,6 +975,37 @@ fn recognize_uploaded_photos_and_their_tags() {
             .collect::<Vec<_>>(),
         [("GET", "tagged_Sm"), ("GET", "untagged_Sm")]
     );
+}
+
+const PHOTO_PREVIEWS: [(&str, &str); 2] = [
+    ("photo-tagged", "tagged_Sm"),
+    ("photo-untagged", "untagged_Sm"),
+];
+
+fn assert_both_sm_previews(
+    recorder: &SceneRecorder,
+    cx: &mut HeadlessAppContext,
+    handle: AnyWindowHandle,
+) {
+    wait_for_recorded(cx, handle, "both rendered thumbnails", |window| {
+        assert!(
+            window.try_find("reload-tagged").is_none()
+                && window.try_find("reload-untagged").is_none(),
+            "SM unavailable"
+        );
+        PHOTO_PREVIEWS.iter().all(|(card, _)| {
+            window
+                .within(*card)
+                .try_find("thumbnail")
+                .is_some_and(|image| image.visible())
+        })
+    });
+    cx.update_window(handle, |_, window, _| {
+        for (card, object_key) in PHOTO_PREVIEWS {
+            assert_sm_pixels(recorder, window, card, object_key);
+        }
+    })
+    .unwrap();
 }
 
 fn assert_photo_tags(window: &mut Window, id: &str, expected: &[&str]) {
@@ -997,6 +1053,471 @@ fn assert_sm_pixels(
         *decoded.get_pixel(decoded.width() / 2, decoded.height() / 2),
         "{parent} must paint the pixels from {object_key}"
     );
+}
+
+#[test]
+fn reopen_an_already_viewed_photo_offline() {
+    const TEST: &str = "reopen_an_already_viewed_photo_offline";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    Catalog::record_sm(&catalog.db_url, "tagged_Sm");
+    let target = download_preview_then_stop_storage(&catalog, TEST);
+    catalog.run_isolated(TEST, "tagged_Sm", Some(&target));
+}
+
+fn download_preview_then_stop_storage(catalog: &Catalog, test: &str) -> String {
+    let mut target = String::new();
+    let requests = with_storage(
+        |_| thumbnail_fixture("tagged_Sm"),
+        |endpoint| {
+            target = endpoint.to_owned();
+            catalog.run_isolated(test, "tagged_Sm", Some(endpoint));
+        },
+    );
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].key, "photo-1_Sm");
+    target
+}
+
+#[test]
+fn reopen_an_already_viewed_photo_offline_isolates_storage_targets() {
+    const TEST: &str = "reopen_an_already_viewed_photo_offline_isolates_storage_targets";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    with_storage(
+        |_| thumbnail_fixture("tagged_Sm"),
+        |endpoint| {
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            let other = run_with_storage(&catalog, TEST, "untagged_Sm", |_| {
+                thumbnail_fixture("untagged_Sm")
+            });
+            assert_eq!(other.len(), 1);
+        },
+    );
+}
+
+#[test]
+fn reopen_an_already_viewed_photo_offline_isolates_buckets_on_one_endpoint() {
+    const TEST: &str = "reopen_an_already_viewed_photo_offline_isolates_buckets_on_one_endpoint";
+    const BUCKETS: [(&str, &str); 2] = [
+        (TEST_BUCKET, "tagged_Sm"),
+        ("desktop-photo-other", "untagged_Sm"),
+    ];
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let check_buckets = |endpoint: &str| {
+        for (bucket, fixture) in BUCKETS {
+            catalog.run_isolated_with_storage(TEST, fixture, Some((endpoint, bucket)));
+        }
+    };
+    let mut target = String::new();
+    let requests = with_bucket_storage(
+        |bucket, _| {
+            let (_, fixture) = BUCKETS.into_iter().find(|(name, _)| *name == bucket)?;
+            thumbnail_fixture(fixture)
+        },
+        |endpoint| {
+            target = endpoint.to_owned();
+            check_buckets(endpoint);
+        },
+    );
+    assert_eq!(requests.len(), BUCKETS.len());
+    for (request, (bucket, _)) in requests.iter().zip(BUCKETS) {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.bucket, bucket);
+        assert_eq!(request.key, "photo-1_Sm");
+    }
+    check_buckets(&target);
+}
+
+#[test]
+fn reuse_previews_for_older_photos_without_a_digest_offline_without_backfill() {
+    const TEST: &str = "reuse_previews_for_older_photos_without_a_digest_offline_without_backfill";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let target = download_preview_then_stop_storage(&catalog, TEST);
+    catalog.assert_no_variant_measurements();
+    catalog.run_isolated(TEST, "tagged_Sm", Some(&target));
+    catalog.assert_no_variant_measurements();
+}
+
+#[test]
+fn reuse_previews_for_older_photos_without_a_digest() {
+    const TEST: &str = "reuse_previews_for_older_photos_without_a_digest";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let mut responses = ["tagged_Sm", "untagged_Sm"].into_iter();
+    let requests = with_storage(
+        move |_| thumbnail_fixture(responses.next()?),
+        |endpoint| {
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            Catalog::record_sm(&catalog.db_url, "untagged_Sm");
+            catalog.run_isolated(TEST, "untagged_Sm", Some(endpoint));
+        },
+    );
+    assert_eq!(requests.len(), 2);
+}
+
+const PREVIEW_CACHE: &str = "Library/Caches/com.victorhqc.desktop/previews-v1";
+const PREVIEW_CACHE_LIMIT: u64 = 128 * 1024 * 1024;
+
+fn only_cached_preview(catalog: &Catalog) -> PathBuf {
+    let entries: Vec<_> = fs::read_dir(catalog.dir.path().join(PREVIEW_CACHE))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 1);
+    entries.into_iter().next().unwrap()
+}
+
+#[test]
+fn reject_a_readable_jpeg_with_the_wrong_content_in_cache() {
+    const TEST: &str = "reject_a_readable_jpeg_with_the_wrong_content_in_cache";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    Catalog::record_sm(&catalog.db_url, "tagged_Sm");
+    let requests = with_storage(
+        |_| thumbnail_fixture("tagged_Sm"),
+        |endpoint| {
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            let path = only_cached_preview(&catalog);
+            fs::write(&path, thumbnail_fixture("untagged_Sm").unwrap()).unwrap();
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            assert_eq!(
+                fs::read(path).unwrap(),
+                thumbnail_fixture("tagged_Sm").unwrap()
+            );
+        },
+    );
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn reject_a_readable_jpeg_with_the_wrong_content_on_download() {
+    const TEST: &str = "reject_a_readable_jpeg_with_the_wrong_content_on_download";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_photo_with_fallback();
+    Catalog::record_sm(&catalog.db_url, "tagged_Sm");
+    fs::create_dir_all(catalog.dir.path().join(PREVIEW_CACHE)).unwrap();
+    let mut responses = ["untagged_Sm", "tagged_Sm"].into_iter();
+    let requests = run_with_storage(&catalog, TEST, "retry-empty", move |_| {
+        thumbnail_fixture(responses.next()?)
+    });
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        fs::read(only_cached_preview(&catalog)).unwrap(),
+        thumbnail_fixture("tagged_Sm").unwrap()
+    );
+}
+
+#[test]
+fn bound_the_cache_evicted_photos_use_the_normal_preview_flow() {
+    const TEST: &str = "bound_the_cache_evicted_photos_use_the_normal_preview_flow";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let step = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
+        let recorder = SceneRecorder::default();
+        let mut cx = recorder.app();
+        let handle = open_recorded_photos(&db_url, &mut cx);
+        if let Some((card, _)) = PHOTO_PREVIEWS.into_iter().find(|(_, key)| *key == step) {
+            wait_for_recorded(&mut cx, handle, "evicted SM request", |_| {
+                Path::new("preview-requested").exists()
+            });
+            cx.update_window(handle, |_, window, _| {
+                assert_local_preview(&recorder, window, card);
+            })
+            .unwrap();
+            fs::write("release-previews", []).unwrap();
+        }
+        return assert_both_sm_previews(&recorder, &mut cx, handle);
+    }
+
+    let catalog = Catalog::new();
+    catalog.seed_tagged_and_untagged_photos();
+    catalog.seed("UPDATE photos SET blurhash = '000010'");
+    let home = catalog.dir.path().to_owned();
+    let tagged = thumbnail_fixture("tagged_Sm").unwrap();
+    let untagged = thumbnail_fixture("untagged_Sm").unwrap();
+    let budget = tagged.len().max(untagged.len());
+    let ballast = reserve_preview_cache_space(&catalog, budget);
+    let mut target = String::new();
+    let mut evicted = "";
+    let mut count = 0;
+    let requests = with_storage(
+        move |key| {
+            count += 1;
+            if count == 3 {
+                hold_preview_until_released(&home);
+            }
+            thumbnail_fixture(key)
+        },
+        |endpoint| {
+            target = endpoint.to_owned();
+            catalog.run_isolated(TEST, "warm", Some(endpoint));
+            fs::remove_file(&ballast).unwrap();
+            let retained = fs::read(only_cached_preview(&catalog)).unwrap();
+            assert!(retained.len() <= budget);
+            evicted = if retained == tagged {
+                "untagged_Sm"
+            } else {
+                assert_eq!(retained, untagged);
+                "tagged_Sm"
+            };
+            catalog.run_isolated(TEST, evicted, Some(endpoint));
+        },
+    );
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| r.method == "GET"));
+    assert_eq!(requests[2].key, evicted);
+    catalog.run_isolated(TEST, "offline", Some(&target));
+}
+
+fn reserve_preview_cache_space(catalog: &Catalog, remaining: usize) -> PathBuf {
+    let cache = catalog.dir.path().join(PREVIEW_CACHE);
+    fs::create_dir_all(&cache).unwrap();
+    let path = cache.join(format!("{:064x}.jpg", 0));
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(PREVIEW_CACHE_LIMIT - remaining as u64)
+        .unwrap();
+    // Keep the sparse reservation newer than either download so LRU evicts a real preview.
+    file.set_modified(SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
+    path
+}
+
+#[test]
+fn recover_from_unavailable_or_invalid_cache_data() {
+    const TEST: &str = "recover_from_unavailable_or_invalid_cache_data";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_photo_with_fallback();
+    let mut count = 0;
+    let requests = with_storage(
+        move |_| {
+            count += 1;
+            match count {
+                2 | 6 => None,
+                4 => Some(b"invalid jpeg".to_vec()),
+                _ => thumbnail_fixture("tagged_Sm"),
+            }
+        },
+        |endpoint| {
+            let run = |step| catalog.run_isolated(TEST, step, Some(endpoint));
+            run("tagged_Sm");
+            let path = only_cached_preview(&catalog);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(PREVIEW_CACHE_LIMIT + 1)
+                .unwrap();
+            run("retry-oversized");
+            fs::write(&path, b"corrupt").unwrap();
+            run("retry-corrupt");
+            run("tagged_Sm");
+            fs::remove_file(&path).unwrap();
+            run("retry-empty");
+            run("tagged_Sm");
+        },
+    );
+    assert_eq!(requests.len(), 7);
+}
+
+#[test]
+fn recover_from_unavailable_or_invalid_cache_data_when_unwritable() {
+    const TEST: &str = "recover_from_unavailable_or_invalid_cache_data_when_unwritable";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        return check_cached_photo(&db_url);
+    }
+    let catalog = Catalog::new();
+    catalog.seed_photo_with_fallback();
+    let dir = catalog.dir.path().join(PREVIEW_CACHE);
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::write(&dir, b"not a directory").unwrap();
+    let mut responses = [None, Some("tagged_Sm"), Some("tagged_Sm")].into_iter();
+    let requests = with_storage(
+        move |_| responses.next().flatten().and_then(thumbnail_fixture),
+        |endpoint| {
+            catalog.run_isolated(TEST, "retry-unwritable", Some(endpoint));
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+        },
+    );
+    assert_eq!(requests.len(), 3);
+    assert_eq!(fs::read(dir).unwrap(), b"not a directory");
+}
+
+#[test]
+fn distinguish_editorial_changes_from_replacements() {
+    const TEST: &str = "distinguish_editorial_changes_from_replacements";
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        if env::var("DESKTOP_TEST_PHOTO_STEP").unwrap() != "replace" {
+            return check_cached_photo(&db_url);
+        }
+        let recorder = SceneRecorder::default();
+        let mut cx = recorder.app();
+        let handle = open_recorded_photos(&db_url, &mut cx);
+        wait_for_recorded(&mut cx, handle, "original SM", |window| {
+            window.try_find("thumbnail").is_some()
+        });
+        Catalog::record_sm(&db_url, "untagged_Sm");
+        click(handle, &mut cx, "photo-photo-1");
+        wait_for_recorded(&mut cx, handle, "replacement SM", |window| {
+            window.try_find("photo-title").is_some() && window.try_find("thumbnail").is_some()
+        });
+        cx.update_window(handle, |_, window, _| {
+            assert_sm_pixels(&recorder, window, "detail-preview", "untagged_Sm");
+        })
+        .unwrap();
+        click(handle, &mut cx, "back-to-photos");
+        cx.update_window(handle, |_, window, _| {
+            assert_sm_pixels(&recorder, window, "photo-photo-1", "untagged_Sm");
+        })
+        .unwrap();
+        return;
+    }
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    Catalog::record_sm(&catalog.db_url, "tagged_Sm");
+    let mut responses = ["tagged_Sm", "untagged_Sm"].into_iter();
+    let requests = with_storage(
+        move |_| thumbnail_fixture(responses.next()?),
+        |endpoint| {
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            catalog.seed(
+                "UPDATE photos SET title = 'Edited', updated_at = 12;
+            INSERT INTO tags (id, name, created_at, updated_at) VALUES ('film', 'film', 0, 0);
+            INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('attached', 'film', 'photo-1')",
+            );
+            catalog.run_isolated(TEST, "tagged_Sm", Some(endpoint));
+            catalog.run_isolated(TEST, "replace", Some(endpoint));
+            catalog.run_isolated(TEST, "untagged_Sm", Some(endpoint));
+        },
+    );
+    assert_eq!(requests.len(), 2);
+}
+
+#[test]
+fn distinguish_editorial_changes_from_replacements_reuses_identical_sm_jpeg() {
+    let catalog = Catalog::new();
+    let home = catalog.dir.path();
+    fixture_exiftool(home);
+    let source = source_jpeg(home, "new.jpg", (12, 8));
+    fs::copy(source, home.join("replacement.jpg")).unwrap();
+
+    let requests = with_storage(
+        |_| None,
+        |endpoint| {
+            catalog.run_isolated(PARITY_TEST, "new", Some(endpoint));
+            let (id, title, _) = catalog.only_photo();
+            catalog.run_isolated(PARITY_TEST, "replace", Some(endpoint));
+            assert_eq!(catalog.only_photo(), (id, title, "replacement.jpg".into()));
+            catalog.run_isolated(PARITY_TEST, "cached", Some(endpoint));
+        },
+    );
+    let sm_key = format!("{}_Sm", catalog.only_photo().0);
+    let uploads: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "PUT" && r.key == sm_key)
+        .map(|r| r.body.as_slice())
+        .collect();
+    assert_eq!(uploads.len(), 2);
+    assert!(
+        uploads[0] == uploads[1],
+        "SM JPEG bytes changed on replacement"
+    );
+    let downloads: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "GET")
+        .map(|r| r.key.as_str())
+        .collect();
+    assert_eq!(
+        downloads,
+        [sm_key],
+        "identical replacement triggered a download"
+    );
+}
+
+fn assert_rejected_download_not_cached(cache_state: &str) {
+    if cache_state == "unwritable" {
+        assert_eq!(fs::read(PREVIEW_CACHE).unwrap(), b"not a directory");
+        return;
+    }
+    for entry in fs::read_dir(PREVIEW_CACHE).unwrap() {
+        let entry = entry.unwrap();
+        match cache_state {
+            "empty" => panic!("cached the rejected download before Reload"),
+            "oversized" => assert_eq!(entry.metadata().unwrap().len(), PREVIEW_CACHE_LIMIT + 1),
+            "corrupt" => assert_eq!(fs::read(entry.path()).unwrap(), b"corrupt"),
+            _ => panic!("unexpected cache state: {cache_state}"),
+        }
+    }
+}
+
+fn check_cached_photo(db_url: &str) {
+    let step = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let handle = open_recorded_photos(db_url, &mut cx);
+    let expected = if let Some(cache_state) = step.strip_prefix("retry-") {
+        wait_for_recorded(&mut cx, handle, "Reload after rejected preview", |window| {
+            assert!(
+                window.try_find("thumbnail").is_none(),
+                "displayed invalid SM"
+            );
+            window.try_find("reload-photo-1").is_some()
+        });
+        cx.update_window(handle, |_, window, _| {
+            assert_local_preview(&recorder, window, "photo-photo-1");
+        })
+        .unwrap();
+        assert_rejected_download_not_cached(cache_state);
+        click(handle, &mut cx, "reload-photo-1");
+        "tagged_Sm"
+    } else {
+        &step
+    };
+    wait_for_recorded(&mut cx, handle, "cached SM on card", |window| {
+        assert!(
+            window.try_find("reload-photo-1").is_none(),
+            "SM unavailable"
+        );
+        window.try_find("thumbnail").is_some()
+    });
+    cx.update_window(handle, |_, window, _| {
+        assert_sm_pixels(&recorder, window, "photo-photo-1", expected);
+    })
+    .unwrap();
+    click(handle, &mut cx, "photo-photo-1");
+    wait_for_recorded(&mut cx, handle, "photo detail", |window| {
+        window.try_find("photo-title").is_some()
+    });
+    cx.update_window(handle, |_, window, _| {
+        assert_sm_pixels(&recorder, window, "detail-preview", expected);
+    })
+    .unwrap();
 }
 
 fn run_with_slow_preview(test: &str) {
@@ -1122,17 +1643,22 @@ fn run_with_pending_previews(test: &str, step: &'static str) {
         if step != "grid" && key.strip_suffix("_Sm") != Some(step) {
             return thumbnail_fixture(key);
         }
-        fs::write(home.join("preview-requested"), []).unwrap();
-        let release = home.join("release-previews");
-        for _ in 0..500 {
-            if release.exists() {
-                return thumbnail_fixture(key);
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        panic!("preview request was never released");
+        hold_preview_until_released(&home);
+        thumbnail_fixture(key)
     });
     assert_sm_requests(requests);
+}
+
+fn hold_preview_until_released(home: &Path) {
+    fs::write(home.join("preview-requested"), []).unwrap();
+    let release = home.join("release-previews");
+    for _ in 0..500 {
+        if release.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("preview request was never released");
 }
 
 #[test]
@@ -1356,10 +1882,12 @@ async fn retry_one_failed_image_after_timeout(cx: &mut TestAppContext) {
     let server = thread::spawn(move || {
         let (_stalled, _) = listener.accept().unwrap();
         let (retry, _) = listener.accept().unwrap();
-        serve_storage_request(retry, |_| thumbnail_fixture("tagged_Sm"))
+        serve_storage_request(retry, |_, _| thumbnail_fixture("tagged_Sm"))
     });
     catalog.run_isolated(TEST, "timeout", Some(&endpoint));
-    assert_eq!(server.join().unwrap().key, "photo-1_Sm");
+    let request = server.join().unwrap();
+    assert_eq!(request.bucket, TEST_BUCKET);
+    assert_eq!(request.key, "photo-1_Sm");
 }
 
 #[gpui_kit::test]
@@ -1934,12 +2462,20 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
                 let (id, _, _) = tokio::runtime::Runtime::new()
                     .unwrap()
                     .block_on(only_photo(&db_url));
+                wait_for_photo_image(handle, cx, &id, "thumbnail").await;
                 open_photo(handle, cx, &id).await;
                 click(handle, cx, "replace-photo");
                 drop_sources(handle, cx, vec![home.join("replacement.jpg")]);
                 wait_for(handle, cx, "preview-heading").await;
                 click(handle, cx, "transfer-photo");
                 wait_for(handle, cx, "replace-photo").await;
+            }
+            "cached" => {
+                let (id, _, _) = tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(only_photo(&db_url));
+                wait_for_photo_image(handle, cx, &id, "thumbnail").await;
+                open_photo(handle, cx, &id).await;
             }
             "offline" => {
                 assert!(env::var_os("AWS_BUCKET_NAME").is_none());
@@ -1969,6 +2505,15 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
             }
             _ => panic!("unexpected test step: {step}"),
         }
+        if step != "offline" {
+            cx.wait_for(handle, Duration::from_secs(8), |window, _| {
+                window
+                    .within("detail-preview")
+                    .try_find("thumbnail")
+                    .is_some()
+            })
+            .await;
+        }
         return;
     }
 
@@ -1978,7 +2523,7 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
     source_jpeg(home, "new.jpg", (12, 8));
     source_jpeg(home, "replacement.jpg", (8, 12));
 
-    let new = transfer(&catalog, "new");
+    let new = transfer(&catalog, "new", None);
     let (id, title, filename) = catalog.only_photo();
     assert_eq!(
         (title.as_str(), filename.as_str()),
@@ -1988,7 +2533,11 @@ async fn measurements_remain_available_after_upload(cx: &mut TestAppContext) {
     assert_eq!(original, transferred_measurements(&new, &id));
     catalog.run_isolated(PARITY_TEST, "offline", None);
 
-    let replacement = transfer(&catalog, "replace");
+    let original_sm = new
+        .iter()
+        .find(|(key, _)| key == &format!("{id}_Sm"))
+        .unwrap();
+    let replacement = transfer(&catalog, "replace", Some(original_sm.1.clone()));
     assert_eq!(
         catalog.only_photo(),
         (id.clone(), title, "replacement.jpg".into())
@@ -2020,8 +2569,20 @@ fn cli_inspect(home: &Path, db_url: &str, id: &str) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-fn transfer(catalog: &Catalog, step: &str) -> Vec<(String, Vec<u8>)> {
-    let received: Vec<_> = run_with_storage(catalog, PARITY_TEST, step, |_| None)
+fn transfer(catalog: &Catalog, step: &str, original: Option<Vec<u8>>) -> Vec<(String, Vec<u8>)> {
+    let expected_gets = if original.is_some() { 2 } else { 1 };
+    let requests = with_storage(
+        move |_| original.clone(),
+        |endpoint| {
+            catalog.run_isolated(PARITY_TEST, step, Some(endpoint));
+            catalog.run_isolated(PARITY_TEST, "cached", Some(endpoint));
+        },
+    );
+    assert_eq!(
+        requests.iter().filter(|r| r.method == "GET").count(),
+        expected_gets
+    );
+    let received: Vec<_> = requests
         .into_iter()
         .filter(|request| request.method == "PUT")
         .map(|request| (request.key, request.body))
@@ -2034,17 +2595,45 @@ fn run_with_storage(
     catalog: &Catalog,
     test: &str,
     step: &str,
+    get: impl FnMut(&str) -> Option<Vec<u8>> + Send + 'static,
+) -> Vec<StorageRequest> {
+    with_storage(get, |endpoint| {
+        catalog.run_isolated(test, step, Some(endpoint))
+    })
+}
+
+fn with_storage(
     mut get: impl FnMut(&str) -> Option<Vec<u8>> + Send + 'static,
+    run: impl FnOnce(&str),
+) -> Vec<StorageRequest> {
+    let requests = with_bucket_storage(move |_, key| get(key), run);
+    assert!(requests.iter().all(|r| r.bucket == TEST_BUCKET));
+    requests
+}
+
+fn with_bucket_storage(
+    mut get: impl FnMut(&str, &str) -> Option<Vec<u8>> + Send + 'static,
+    run: impl FnOnce(&str),
 ) -> Vec<StorageRequest> {
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let endpoint = format!("http://{}", socket.local_addr().unwrap());
     socket.set_nonblocking(true).unwrap();
     let (done, wait) = mpsc::channel::<()>();
     let storage = thread::spawn(move || {
-        let mut received = Vec::new();
+        let mut received: Vec<StorageRequest> = Vec::new();
         loop {
             match socket.accept() {
-                Ok((stream, _)) => received.push(serve_storage_request(stream, &mut get)),
+                Ok((stream, _)) => {
+                    let request = serve_storage_request(stream, |bucket, key| {
+                        received
+                            .iter()
+                            .rev()
+                            .find(|r| r.method == "PUT" && r.bucket == bucket && r.key == key)
+                            .map(|r| r.body.clone())
+                            .or_else(|| get(bucket, key))
+                    });
+                    received.push(request);
+                }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     if wait.recv_timeout(Duration::from_millis(5))
                         != Err(mpsc::RecvTimeoutError::Timeout)
@@ -2056,20 +2645,21 @@ fn run_with_storage(
             }
         }
     });
-    catalog.run_isolated(test, step, Some(&endpoint));
+    run(&endpoint);
     drop(done);
     storage.join().unwrap()
 }
 
 struct StorageRequest {
     method: String,
+    bucket: String,
     key: String,
     body: Vec<u8>,
 }
 
 fn serve_storage_request(
     stream: TcpStream,
-    get: impl FnOnce(&str) -> Option<Vec<u8>>,
+    get: impl FnOnce(&str, &str) -> Option<Vec<u8>>,
 ) -> StorageRequest {
     // macOS inherits nonblocking mode from the listener.
     stream.set_nonblocking(false).unwrap();
@@ -2081,15 +2671,18 @@ fn serve_storage_request(
     stream.read_line(&mut line).unwrap();
     let mut request = line.split_whitespace();
     let method = request.next().unwrap().to_owned();
-    let key = request
+    let (bucket, key) = request
         .next()
         .unwrap()
         .split('?')
         .next()
         .unwrap()
-        .strip_prefix("/desktop-photo-test/")
+        .strip_prefix('/')
         .unwrap()
-        .to_owned();
+        .split_once('/')
+        .unwrap();
+    let bucket = bucket.to_owned();
+    let key = key.to_owned();
     let mut length = None;
     loop {
         line.clear();
@@ -2113,7 +2706,7 @@ fn serve_storage_request(
     ];
     stream.read_exact(&mut body).unwrap();
     let response = if method == "GET" {
-        get(&key)
+        get(&bucket, &key)
     } else {
         Some(Vec::new())
     };
@@ -2131,7 +2724,12 @@ fn serve_storage_request(
     )
     .unwrap();
     socket.write_all(&response).unwrap();
-    StorageRequest { method, key, body }
+    StorageRequest {
+        method,
+        bucket,
+        key,
+        body,
+    }
 }
 
 fn transferred_measurements(received: &[(String, Vec<u8>)], id: &str) -> String {
