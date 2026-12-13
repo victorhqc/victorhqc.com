@@ -18,20 +18,18 @@
 {% set exif = data.exifMeta %}
 {% set orientation = data.orientation %}
 {% if orientation == "LANDSCAPE" %}
-  {% set style = "aspect-ratio: 3/2; width: calc(100vw - 12rem);" %}
+  {% set style = "width: calc(100vw - 12rem);" %}
 {% else %}
-{% set style = "aspect-ratio: 2/3; height: calc(100vh - 5rem);" %}
+  {% set style = "width: min(100vw - 1.5rem, (100vh - 5rem) * 2 / 3);" %}
 {% endif %}
 <div class="open-photo" style="{{style}}">
   <div class="open-photo__container photo-wrapper">
-    <div class="open-photo__photo-wrapper">
-      <img
-        class="photo progressive-image"
-        src="{{ api_host }}/v1/images/{{ min }}/{{ data.id }}"
-        data-src-hd="{{ api_host }}/v1/images/{{ max }}/{{ data.id }}"
-        alt="{{ data.title }}"
-      />
-    </div>
+    <img
+      class="photo progressive-image"
+      src="{{ api_host }}/v1/images/{{ min }}/{{ data.id }}"
+      data-src-hd="{{ api_host }}/v1/images/{{ max }}/{{ data.id }}"
+      alt="{{ data.title }}"
+    />
     <div class="open-photo__info-wrapper photo--visible photo--hidden">
       <div class="open-photo__info-data">
         <div>

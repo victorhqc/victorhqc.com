@@ -1,6 +1,7 @@
 use core_victorhqc_com::db::migrate;
 use html5ever::tokenizer::{
-    BufferQueue, StartTag, Tag, TagToken, Token, TokenSink, TokenSinkResult, Tokenizer,
+    BufferQueue, CharacterTokens, StartTag, Tag, TagToken, Token, TokenSink, TokenSinkResult,
+    Tokenizer,
     states::RawKind::{Rawtext, Rcdata, ScriptData},
 };
 use reqwest::{Client, Response};
@@ -112,7 +113,17 @@ impl Site {
     }
 
     pub async fn page(&self, path: &str) -> Page {
-        let response = self.get(path).await;
+        self.page_with_agent(path, "Mozilla/5.0").await
+    }
+
+    pub async fn page_with_agent(&self, path: &str, agent: &str) -> Page {
+        let response = self
+            .client
+            .get(self.web_url(path))
+            .header("User-Agent", agent)
+            .send()
+            .await
+            .unwrap();
         let status = response.status();
         let html = response.text().await.unwrap();
         assert!(status.is_success(), "{path} returned {status}: {html}");
@@ -294,6 +305,7 @@ async fn insert_photo(
 
 pub struct Page {
     pub html: String,
+    pub descriptions: Vec<String>,
     tags: Vec<Tag>,
 }
 
@@ -306,8 +318,28 @@ impl Page {
         tokenizer.end();
         Self {
             html,
-            tags: tokenizer.sink.0.into_inner(),
+            descriptions: tokenizer.sink.descriptions.into_inner(),
+            tags: tokenizer.sink.tags.into_inner(),
         }
+    }
+
+    pub fn desktop_caption(&self) -> &str {
+        let (_, caption) = self
+            .html
+            .split_once(r#"<p class="one-photo__caption">"#)
+            .expect("missing desktop caption");
+        let (caption, _) = caption.split_once("</p>").unwrap();
+        caption.trim()
+    }
+
+    pub fn mobile_description_slot(&self) -> &str {
+        let (_, panel) = self
+            .html
+            .split_once(r#"class="photo-info__data-container""#)
+            .expect("missing mobile photo info panel");
+        let (_, after_title) = panel.split_once("</h1>").unwrap();
+        let (before_metadata, _) = after_title.split_once("<h3>").unwrap();
+        before_metadata.trim()
     }
 
     pub fn attributes(&self, tag_name: &str, attribute: &str) -> Vec<&str> {
@@ -321,10 +353,7 @@ impl Page {
     pub fn class_attributes(&self, class_name: &str, attribute: &str) -> Vec<&str> {
         self.tags
             .iter()
-            .filter(|tag| {
-                attr(tag, "class")
-                    .is_some_and(|classes| classes.split_whitespace().any(|c| c == class_name))
-            })
+            .filter(|tag| has_class(tag, class_name))
             .filter_map(|tag| attr(tag, attribute))
             .collect()
     }
@@ -337,23 +366,45 @@ fn attr<'a>(tag: &'a Tag, name: &str) -> Option<&'a str> {
         .map(|attr| attr.value.as_ref())
 }
 
+fn has_class(tag: &Tag, class_name: &str) -> bool {
+    attr(tag, "class").is_some_and(|classes| classes.split_whitespace().any(|c| c == class_name))
+}
+
 #[derive(Default)]
-struct Tags(RefCell<Vec<Tag>>);
+struct Tags {
+    tags: RefCell<Vec<Tag>>,
+    descriptions: RefCell<Vec<String>>,
+    current_description: RefCell<Option<String>>,
+}
 
 impl TokenSink for Tags {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<Self::Handle> {
-        if let TagToken(tag) = token
-            && tag.kind == StartTag
-        {
+        if let CharacterTokens(text) = token {
+            if let Some(description) = self.current_description.borrow_mut().as_mut() {
+                description.push_str(&text);
+            }
+        } else if let TagToken(tag) = token {
+            let description = self.current_description.take();
+            if tag.kind != StartTag {
+                if matches!(tag.name.as_ref(), "p" | "span")
+                    && let Some(text) = description
+                {
+                    self.descriptions.borrow_mut().push(text);
+                }
+                return TokenSinkResult::Continue;
+            }
+            if has_class(&tag, "one-photo__description") {
+                self.current_description.replace(Some(String::new()));
+            }
             let mode = match tag.name.as_ref() {
                 "script" => TokenSinkResult::RawData(ScriptData),
                 "style" => TokenSinkResult::RawData(Rawtext),
                 "title" => TokenSinkResult::RawData(Rcdata),
                 _ => TokenSinkResult::Continue,
             };
-            self.0.borrow_mut().push(tag);
+            self.tags.borrow_mut().push(tag);
             return mode;
         }
         TokenSinkResult::Continue

@@ -49,6 +49,7 @@ impl From<Orientation> for CoreOrientation {
 pub struct Photo {
     pub id: ID,
     pub title: String,
+    pub description: Option<String>,
     pub src: String,
     pub filename: String,
     pub filetype: FileType,
@@ -87,6 +88,7 @@ impl From<CorePhoto> for Photo {
         Photo {
             id: photo.id.into(),
             title: photo.title,
+            description: photo.description,
             src: "TODO".to_string(),
             filename: photo.filename,
             filetype: photo.filetype.into(),

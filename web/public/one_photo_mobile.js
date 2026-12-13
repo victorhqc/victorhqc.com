@@ -1,8 +1,4 @@
 (function () {
-  if (!window.__active_collection__ || !window.__open_photo__) return;
-
-  document.title = `victorhqc.com - ${window.__open_photo__.photo.title}`;
-
   registerTouchHandling();
   function registerTouchHandling() {
     var wrapper = document.querySelector(".open-photo");

@@ -1,7 +1,6 @@
 (function () {
-  if (!window.__active_collection__ || !window.__open_photo__) return;
+  if (!window.__active_collection__) return;
 
-  document.title = `victorhqc.com - ${window.__open_photo__.photo.title}`;
   CLEANUP_EXISTING_LISTENERS();
 
   registerKeyboardNavigation();
@@ -34,10 +33,8 @@
 
   function registerKeyboardNavigation() {
     const ac = window.__active_collection__;
-    const data = window.__open_photo__;
-
-    const nextPath = `/one_photo/${ac.name}/${data.next_id}`;
-    const prevPath = `/one_photo/${ac.name}/${data.prev_id}`;
+    const nextPath = document.querySelector(".one-photo__right-arrow").getAttribute("hx-get");
+    const prevPath = document.querySelector(".one-photo__left-arrow").getAttribute("hx-get");
 
     const listenerSpace = (e) => {
       if (e.key !== " ") return;

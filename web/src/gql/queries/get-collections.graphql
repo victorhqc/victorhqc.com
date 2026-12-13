@@ -6,6 +6,7 @@ query GetCollections($max: Int) {
     photos(maxResults: $max) {
       id
       title
+      description
       orientation
       blurhash
       tags {

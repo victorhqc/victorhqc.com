@@ -129,6 +129,7 @@ enum Orientation {
 type Photo {
 	id: ID!
 	title: String!
+	description: String
 	src: String!
 	filename: String!
 	filetype: FileType!

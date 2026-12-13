@@ -73,10 +73,33 @@
 
 @media (min-width: 768px) {
   .one-photo__photo-wrapper {
-    @apply items-center;
+    align-items: safe center;
   }
 }
 
 .one-photo__container {
-  @apply: h-full;
+  width: min-content;
+}
+
+.one-photo__description {
+  @apply whitespace-pre-line;
+  overflow-wrap: anywhere;
+}
+
+.photo-info__data-container .one-photo__description {
+  @apply mb-3 text-base;
+}
+
+.one-photo__caption {
+  margin: 1rem auto 0;
+  max-width: min(56ch, calc(100% - 26px));
+  font: italic 1rem/1.5 Georgia, serif;
+  color: #56524c;
+  text-align: center;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+}
+
+.one-photo__caption strong {
+  font-style: normal;
 }
