@@ -282,9 +282,14 @@ described above. Run the app from the repository root so it can find ExifTool.
 If you set `DATABASE_URL` explicitly, set the S3 settings in the environment
 too: the app reads `.env` only when `DATABASE_URL` is unset.
 
-1. Click **New photo**, or open a photo and click **Replace photo**.
-2. Enter a title and optional comma-separated tags for a new photo. If the
-   JPEG uses a new Fujifilm recipe, enter a name for it.
+1. From the Photos list, click **New photo** or press **Cmd+N**. The Back
+   arrow or **Cancel** discards the new draft and returns to the list.
+   To replace an image instead, open a photo and click **Replace photo**.
+2. Enter a title and optional tags for a new photo. Type to find a tag, then
+   click a suggestion or press Down and Enter. Press Enter without a selection
+   to add a new tag, or paste a comma-separated list. Click × to remove a tag,
+   or press Backspace in the empty field to remove the last one.
+   If the JPEG uses a new Fujifilm recipe, enter a name for it.
 3. Drag one JPEG from Finder onto **Drop a JPEG here**, or click **Choose JPEG…**.
    Review each output's width, height, and encoded
    byte count. No variants are uploaded until you click **Upload to S3**.

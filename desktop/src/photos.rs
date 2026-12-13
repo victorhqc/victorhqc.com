@@ -7,7 +7,7 @@ mod variants;
 
 use crate::{
     app::run_in_background,
-    components::{DesktopIcon, confirm_empty_homepage},
+    components::{DesktopIcon, TagInput, confirm_empty_homepage},
     thumbnails::Thumbnails,
 };
 use card::PhotoCard;
@@ -19,10 +19,7 @@ use core_victorhqc_com::{
         catalog::{CatalogVariant, inspect_variants},
         exiftool::read_metadata,
         is_supported_source, prepare_photo,
-        upload::{
-            Error as UploadError, PhotoUpload, UploadOutcome, UploadTarget, parse_upload_tags,
-            upload_photo,
-        },
+        upload::{Error as UploadError, PhotoUpload, UploadOutcome, UploadTarget, upload_photo},
     },
     sqlx::{Connection, SqliteConnection},
 };
@@ -136,7 +133,7 @@ impl Draft {
 enum DraftTarget {
     New {
         title: Entity<InputState>,
-        tags: Entity<InputState>,
+        tags: Entity<TagInput>,
     },
     Replace(Photo),
 }
@@ -155,7 +152,7 @@ impl DraftTarget {
                 }
                 Ok(UploadTarget::New {
                     title,
-                    tags: parse_upload_tags(&tags.read(cx).value()),
+                    tags: tags.read(cx).selected().to_vec(),
                 })
             }
             Self::Replace(photo) => Ok(UploadTarget::Replace {
@@ -255,8 +252,25 @@ impl PhotosView {
         }
     }
 
-    pub(crate) fn is_detail(&self) -> bool {
-        matches!(self.page, Page::Detail(_))
+    pub(crate) fn back_button(photos: &Entity<Self>, cx: &App) -> Option<Button> {
+        let view = photos.read(cx);
+        let disabled = match &view.page {
+            Page::Detail(_) => false,
+            Page::Draft(draft) if matches!(draft.target, DraftTarget::New { .. }) => draft.busy(),
+            _ => return None,
+        };
+        let back = view.text("back_to_photos");
+        let photos = photos.clone();
+        Some(
+            Button::new("back-to-photos")
+                .ghost()
+                .small()
+                .icon(DesktopIcon::ArrowLeft)
+                .accessibility_label(back.clone())
+                .tooltip(back)
+                .disabled(disabled)
+                .on_click(move |_, _, cx| photos.update(cx, |view, cx| view.back_to_list(cx))),
+        )
     }
 
     pub(crate) fn detail_heading(&self, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -281,7 +295,7 @@ impl PhotosView {
         )
     }
 
-    pub(crate) fn back_to_list(&mut self, cx: &mut Context<Self>) {
+    fn back_to_list(&mut self, cx: &mut Context<Self>) {
         self.page = Page::List;
         cx.notify();
     }
@@ -402,19 +416,14 @@ impl PhotosView {
         cx.notify();
     }
 
-    fn start_draft(
-        &mut self,
-        replacement: Option<Photo>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let target = match replacement {
-            Some(photo) => DraftTarget::Replace(photo),
-            None => DraftTarget::New {
-                title: cx.new(|cx| InputState::new(window, cx)),
-                tags: cx.new(|cx| InputState::new(window, cx)),
-            },
-        };
+    pub(crate) fn new_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = cx.new(|cx| InputState::new(window, cx));
+        title.update(cx, |field, cx| field.focus(window, cx));
+        let tags = self.tag_input(window, cx);
+        self.start_draft(DraftTarget::New { title, tags }, window, cx);
+    }
+
+    fn start_draft(&mut self, target: DraftTarget, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Draft(Draft {
             target,
             recipe: cx.new(|cx| InputState::new(window, cx)),
@@ -422,6 +431,21 @@ impl PhotosView {
             error: None,
         });
         cx.notify();
+    }
+
+    fn tag_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TagInput> {
+        let names = run_in_background(cx, active_tags(self.db_url.clone()));
+
+        cx.new(|cx: &mut Context<TagInput>| {
+            cx.spawn(async move |input, cx| match names.await {
+                Ok(tags) => {
+                    let _ = input.update(cx, |input, cx| input.set_active_tags(tags, cx));
+                }
+                Err(error) => eprintln!("{error:#}"),
+            })
+            .detach();
+            TagInput::new(window, cx)
+        })
     }
 
     fn choose_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -581,10 +605,7 @@ impl PhotosView {
         }
         match &draft.target {
             DraftTarget::Replace(photo) => self.inspect(photo.id.clone(), window, cx),
-            DraftTarget::New { .. } => {
-                self.page = Page::List;
-                cx.notify();
-            }
+            DraftTarget::New { .. } => self.back_to_list(cx),
         }
     }
 
@@ -636,6 +657,9 @@ impl PhotosView {
         let body = v_flex()
             .id("draft-fields-and-preview")
             .overflow_y_scroll()
+            .mx_neg_1()
+            .px_1()
+            .pb_1()
             .min_h_0()
             .gap_4()
             .child(Label::new(self.text(draft.target.heading())).text_xl())
@@ -646,7 +670,7 @@ impl PhotosView {
                         .text_color(cx.theme().danger),
                 )
             })
-            .child(self.render_draft_fields(draft))
+            .child(self.render_draft_fields(draft, cx))
             .children(self.render_draft_source(&draft.stage, cx));
         v_flex()
             .w_full()
@@ -657,7 +681,7 @@ impl PhotosView {
             .child(self.render_draft_actions(draft, cx))
     }
 
-    fn render_draft_fields(&self, draft: &Draft) -> impl IntoElement {
+    fn render_draft_fields(&self, draft: &Draft, cx: &App) -> impl IntoElement + use<> {
         let field = |id: &'static str, name, state: &Entity<InputState>| {
             let label = self.text(name);
             v_flex()
@@ -677,7 +701,7 @@ impl PhotosView {
             .map(|this| match &draft.target {
                 DraftTarget::New { title, tags } => this
                     .child(field("photo-upload-title", "title", title))
-                    .child(field("photo-upload-tags", "upload_tags", tags)),
+                    .child(TagInput::field(tags, self.locale, draft.busy(), cx)),
                 DraftTarget::Replace(photo) => {
                     this.child(heading::photo_heading(photo, self.text("copy_photo_id")))
                 }
@@ -802,9 +826,7 @@ impl PhotosView {
                         .primary()
                         .icon(DesktopIcon::Plus)
                         .label(self.text("new_photo"))
-                        .on_click(
-                            cx.listener(|view, _, window, cx| view.start_draft(None, window, cx)),
-                        ),
+                        .on_click(cx.listener(|view, _, window, cx| view.new_photo(window, cx))),
                 ),
             )
             .map(|content| {
@@ -861,7 +883,7 @@ impl PhotosView {
                     .primary()
                     .label(self.text("replace_photo"))
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.start_draft(Some(replacement.clone()), window, cx);
+                        view.start_draft(DraftTarget::Replace(replacement.clone()), window, cx);
                     })),
             ),
         )
@@ -921,6 +943,11 @@ impl PhotosView {
             .id("photo-error")
             .text_color(cx.theme().danger)
     }
+}
+
+async fn active_tags(url: String) -> gpui_kit::Result<Vec<String>> {
+    let mut conn = SqliteConnection::connect(&url).await?;
+    Ok(Tag::list_active_names(&mut conn).await?)
 }
 
 async fn list_photos(url: String) -> gpui_kit::Result<Vec<PhotoCard>> {
