@@ -98,6 +98,7 @@ cargo build -p cli-victorhqc-com
 ./target/debug/cli-victorhqc-com collection create \
   --title "Travel Photos" --slug travel-photos --source-tag travel --position 1
 ./target/debug/cli-victorhqc-com collection reorder --slug travel-photos --position 0
+./target/debug/cli-victorhqc-com collection set-landing --slug travel-photos
 ```
 
 `collection list` writes a JSON array in navigation order. The source tag for
@@ -108,8 +109,12 @@ collection does not change.
 
 `collection reorder` moves an existing collection to its final position. Use
 `0` for the first position and the collection count minus `1` for the last.
-The command does not prompt or change the landing collection. These commands
-do not use S3 or publish changes.
+The command does not prompt or change the landing collection.
+
+`collection set-landing` changes the homepage collection without moving any
+rows. Assigning an empty collection or losing the last homepage landscape
+requires `--allow-empty-homepage`. The CLI fails without prompting if that
+flag is missing. Collection commands do not use S3 or publish changes.
 
 ### Upload and inspect local photos
 
@@ -126,6 +131,10 @@ Pass `--tags ""` to create without tags. When the EXIF data contains a new
 Fujifilm recipe, pass `--recipe-name NAME` with the other non-interactive
 arguments. The existing `create --source` and `re-upload --id --source` forms
 still prompt when they need input.
+
+If a replacement would turn the last homepage landscape into a portrait,
+`re-upload` stops before transferring any variants. Add `--allow-empty-homepage`
+to confirm that change. `--non-interactive` alone does not confirm it.
 
 Both upload commands print the dimensions and byte count of each variant
 before transfer. The CLI prints the photo ID on success. `inspect` reads only
@@ -158,7 +167,10 @@ directly with your own environment or `.env`.
 2. Enter a title and a URL slug. Search for an active source tag and select it.
 3. Click **Create collection**. The new collection appears last in the list.
 4. Drag a row onto another row to move it to that position.
-5. Run `collection list` with the CLI to read the same catalog.
+5. Right-click a row and choose **Set as landing collection** to change which
+   collection supplies the homepage photos. Cancel the warning to keep the
+   current collection, or continue to allow a homepage without landscapes.
+6. Run `collection list` with the CLI to read the same catalog.
 
 Collection edits do not use S3. The app does not publish the catalog.
 

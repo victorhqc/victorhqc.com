@@ -5,24 +5,27 @@ mod layout;
 mod membership;
 mod variants;
 
-use crate::{app::run_in_background, components::DesktopIcon, thumbnails::Thumbnails};
+use crate::{
+    app::run_in_background,
+    components::{DesktopIcon, confirm_empty_homepage},
+    thumbnails::Thumbnails,
+};
 use card::PhotoCard;
 use core_victorhqc_com::{
     aws::{S3, image_size::ImageVariant},
     db::get_pool,
     models::{collection::Collection, photo::Photo, tag::Tag},
     photo::{
-        PreparedPhoto,
         catalog::{CatalogVariant, inspect_variants},
         exiftool::read_metadata,
         is_supported_source, prepare_photo,
         upload::{
-            Error as UploadError, PhotoUpload, UploadTarget, parse_upload_tags, upload_photo,
+            Error as UploadError, PhotoUpload, UploadOutcome, UploadTarget, parse_upload_tags,
+            upload_photo,
         },
     },
     sqlx::{Connection, SqliteConnection},
 };
-use fuji::exif::ExifData;
 use gpui_kit::{
     App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
@@ -100,12 +103,16 @@ impl Draft {
         matches!(self.stage, Stage::Preparing | Stage::Uploading)
     }
 
-    fn begin_transfer(&mut self, cx: &App) -> Result<Option<Transfer>, &'static str> {
+    fn begin_transfer(
+        &mut self,
+        allow_empty_homepage: bool,
+        cx: &App,
+    ) -> Result<Option<Transfer>, &'static str> {
         if !matches!(self.stage, Stage::Ready(_)) {
             return Ok(None);
         }
 
-        let target = self.target.upload_target(cx)?;
+        let target = self.target.upload_target(allow_empty_homepage, cx)?;
         let bucket = std::env::var("AWS_BUCKET_NAME")
             .ok()
             .filter(|bucket| !bucket.trim().is_empty())
@@ -135,7 +142,11 @@ enum DraftTarget {
 }
 
 impl DraftTarget {
-    fn upload_target(&self, cx: &App) -> Result<UploadTarget, &'static str> {
+    fn upload_target(
+        &self,
+        allow_empty_homepage: bool,
+        cx: &App,
+    ) -> Result<UploadTarget, &'static str> {
         match self {
             Self::New { title, tags } => {
                 let title = title.read(cx).value().trim().to_owned();
@@ -149,6 +160,7 @@ impl DraftTarget {
             }
             Self::Replace(photo) => Ok(UploadTarget::Replace {
                 id: photo.id.clone(),
+                allow_empty_homepage,
             }),
         }
     }
@@ -164,46 +176,34 @@ impl DraftTarget {
 enum Stage {
     ChooseSource,
     Preparing,
-    Ready(PreparedSource),
+    Ready(PhotoUpload),
     Uploading,
 }
 
-struct PreparedSource {
-    path: PathBuf,
-    exif: Vec<ExifData>,
-    photo: PreparedPhoto,
-}
-
-impl PreparedSource {
-    fn new(path: PathBuf) -> gpui_kit::Result<Self> {
-        let exif = read_metadata(&path)?;
-        let photo = prepare_photo(&path)?;
-        Ok(Self { path, exif, photo })
-    }
+fn prepare_upload(path: PathBuf) -> gpui_kit::Result<PhotoUpload> {
+    let exif = read_metadata(&path)?;
+    let prepared = prepare_photo(&path)?;
+    Ok(PhotoUpload {
+        path,
+        exif,
+        prepared,
+    })
 }
 
 struct Transfer {
-    source: PreparedSource,
+    source: PhotoUpload,
     bucket: String,
     target: UploadTarget,
     recipe_name: Option<String>,
 }
 
 impl Transfer {
-    async fn run(self, db_url: String) -> gpui_kit::Result<String> {
+    async fn run(self, db_url: String) -> gpui_kit::Result<UploadOutcome> {
         let pool = get_pool(&db_url).await?;
         let storage = S3::new(&self.bucket).await;
-        Ok(upload_photo(
-            &pool,
-            &storage,
-            PhotoUpload {
-                source: &self.source.path,
-                exif: &self.source.exif,
-                prepared: self.source.photo,
-            },
-            self.target,
-            || self.recipe_name,
-        )
+        Ok(upload_photo(&pool, &storage, self.source, self.target, || {
+            self.recipe_name
+        })
         .await?)
     }
 }
@@ -420,7 +420,7 @@ impl PhotosView {
         cx.spawn_in(window, async move |view, cx| {
             let prepared = match choice.await {
                 Ok(Some(path)) => cx
-                    .background_spawn(async move { PreparedSource::new(path) })
+                    .background_spawn(async move { prepare_upload(path) })
                     .await
                     .map(Some),
                 Ok(None) => Ok(None),
@@ -447,11 +447,16 @@ impl PhotosView {
         cx.notify();
     }
 
-    fn transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn transfer(
+        &mut self,
+        allow_empty_homepage: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Page::Draft(draft) = &mut self.page else {
             return;
         };
-        let transfer = match draft.begin_transfer(cx) {
+        let transfer = match draft.begin_transfer(allow_empty_homepage, cx) {
             Ok(Some(transfer)) => transfer,
             Ok(None) => return,
             Err(key) => return self.show_draft_error(key, cx),
@@ -470,12 +475,27 @@ impl PhotosView {
 
     fn finish_transfer(
         &mut self,
-        result: gpui_kit::Result<String>,
+        result: gpui_kit::Result<UploadOutcome>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(id) => self.open_uploaded_photo(id, window, cx),
+            Ok(UploadOutcome::Uploaded(id)) => self.open_uploaded_photo(id, window, cx),
+            Ok(UploadOutcome::NeedsHomepageConfirmation(source)) => {
+                confirm_empty_homepage(
+                    self.locale,
+                    window,
+                    cx,
+                    move |view, confirmed, window, cx| {
+                        if let Page::Draft(draft) = &mut view.page {
+                            draft.stage = Stage::Ready(source);
+                            if confirmed {
+                                view.transfer(true, window, cx);
+                            }
+                        }
+                    },
+                );
+            }
             Err(error) => {
                 if let Page::Draft(draft) = &mut self.page {
                     draft.stage = Stage::ChooseSource;
@@ -643,7 +663,7 @@ impl PhotosView {
                     "prepared-variants",
                     self.locale,
                     source
-                        .photo
+                        .prepared
                         .variants
                         .iter()
                         .map(|output| (&output.variant, Some(output.into()))),
@@ -710,7 +730,9 @@ impl PhotosView {
                     Button::new("transfer-photo")
                         .primary()
                         .label(self.text("transfer_photo"))
-                        .on_click(cx.listener(|view, _, window, cx| view.transfer(window, cx))),
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.transfer(false, window, cx)),
+                        ),
                 )
             })
     }

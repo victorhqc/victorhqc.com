@@ -1,6 +1,6 @@
 use crate::{
     app::run_in_background,
-    components::{DesktopIcon, compact_tag},
+    components::{DesktopIcon, compact_tag, confirm_empty_homepage},
 };
 use core_victorhqc_com::{
     models::{
@@ -20,6 +20,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputState},
         label::Label,
+        menu::{ContextMenuExt, PopupMenuItem},
         select::{SearchableVec, Select, SelectItem, SelectState},
         sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
         v_flex,
@@ -181,6 +182,10 @@ enum CatalogEdit {
         slug: String,
         position: i64,
     },
+    SetLanding {
+        slug: String,
+        allow_empty_homepage: bool,
+    },
 }
 
 impl CatalogEdit {
@@ -190,6 +195,7 @@ impl CatalogEdit {
             .map_err(|source| match self {
                 Self::Append { .. } => CollectionError::Create { source },
                 Self::Move { .. } => CollectionError::Reorder { source },
+                Self::SetLanding { .. } => CollectionError::Landing { source },
             })?;
         match self {
             Self::Append { title, slug, tag } => {
@@ -197,6 +203,12 @@ impl CatalogEdit {
             }
             Self::Move { slug, position } => {
                 Collection::reorder(&mut conn, &slug, position).await?;
+            }
+            Self::SetLanding {
+                slug,
+                allow_empty_homepage,
+            } => {
+                Collection::set_landing(&mut conn, &slug, allow_empty_homepage).await?;
             }
         }
         Collection::list(&mut conn).await
@@ -325,10 +337,35 @@ impl CatalogView {
         cx.notify();
 
         let append = matches!(&edit, CatalogEdit::Append { .. });
+        let landing = match &edit {
+            CatalogEdit::SetLanding { slug, .. } => Some(slug.clone()),
+            _ => None,
+        };
         let save = run_in_background(cx, edit.save(self.db_url.clone()));
         cx.spawn_in(window, async move |view, cx| {
             let result = save.await;
-            let _ = view.update_in(cx, |view, _, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
+                if let (Some(slug), Err(CollectionError::HomepageConfirmation)) = (landing, &result)
+                {
+                    return confirm_empty_homepage(
+                        view.locale,
+                        window,
+                        cx,
+                        move |view, confirmed, window, cx| {
+                            view.saving = false;
+                            if confirmed {
+                                view.edit(
+                                    CatalogEdit::SetLanding {
+                                        slug,
+                                        allow_empty_homepage: true,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        },
+                    );
+                }
                 view.saving = false;
                 let saved = matches!(&result, Ok(_) | Err(CollectionError::List { .. }));
                 match result {
@@ -365,9 +402,7 @@ impl CatalogView {
                 eprintln!("{error}");
                 self.text("list_failed")
             }
-            CollectionError::Reorder { .. }
-            | CollectionError::SlugNotFound { .. }
-            | CollectionError::InvalidReorderPosition { .. } => {
+            CollectionError::Reorder { .. } | CollectionError::InvalidReorderPosition { .. } => {
                 eprintln!("{error}");
                 self.text("move_failed")
             }
@@ -451,6 +486,10 @@ impl CatalogView {
             title = &collection.title,
         );
         let position = collection.navigation_position;
+        let slug = collection.slug.clone();
+        let view = cx.weak_entity();
+        let set_landing = self.text("set_landing");
+        let disabled = collection.is_landing || self.saving;
         let payload = DraggedCollection {
             slug: collection.slug.clone(),
             title: collection.title.clone().into(),
@@ -501,7 +540,31 @@ impl CatalogView {
             )
             .child(compact_tag(&collection.source_tag, cx))
             .when(collection.is_landing, |this| {
-                this.child(Label::new(self.text("landing_collection")).text_sm())
+                this.child(
+                    Label::new(self.text("landing_collection"))
+                        .id("landing")
+                        .text_sm(),
+                )
+            })
+            .context_menu(move |menu, _, _| {
+                let view = view.clone();
+                let slug = slug.clone();
+                menu.item(
+                    PopupMenuItem::new(set_landing.clone())
+                        .disabled(disabled)
+                        .on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |view, cx| {
+                                view.edit(
+                                    CatalogEdit::SetLanding {
+                                        slug: slug.clone(),
+                                        allow_empty_homepage: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
             })
     }
 

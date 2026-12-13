@@ -2694,7 +2694,6 @@ dependencies = [
  "blurhash",
  "core-victorhqc-com",
  "dotenvy",
- "fuji",
  "gpui-kit",
  "gpui-pre-apple",
  "image",

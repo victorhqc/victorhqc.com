@@ -6,7 +6,7 @@ mod photo;
 mod utils;
 
 use clap::{Parser, Subcommand};
-use core_victorhqc_com::{aws::S3, db::get_pool, sqlx::SqlitePool};
+use core_victorhqc_com::{aws::S3, db::get_pool, models::collection, sqlx::SqlitePool};
 use std::{error::Error, path::Path, process::ExitCode};
 
 #[tokio::main]
@@ -15,6 +15,12 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error}");
+            if matches!(
+                error.downcast_ref(),
+                Some(collection::Error::HomepageConfirmation)
+            ) {
+                eprintln!("Confirm with --allow-empty-homepage.");
+            }
             ExitCode::FAILURE
         }
     }
@@ -65,6 +71,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Commands::ReUpload {
             id,
             source,
+            allow_empty_homepage,
             non_interactive,
             recipe_name,
         } => {
@@ -77,6 +84,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 &s3,
                 commands::upload::Request::Replace {
                     id: &id,
+                    allow_empty_homepage,
                     non_interactive,
                     recipe_name,
                 },
@@ -150,6 +158,9 @@ enum Commands {
         /// Do not prompt for a new Fujifilm recipe name.
         #[arg(long)]
         non_interactive: bool,
+        /// Confirm replacing the last homepage landscape with a portrait.
+        #[arg(long)]
+        allow_empty_homepage: bool,
         /// Name to use if EXIF contains an unrecognized Fujifilm recipe.
         #[arg(long, requires = "non_interactive")]
         recipe_name: Option<String>,

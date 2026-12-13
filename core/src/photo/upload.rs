@@ -6,6 +6,7 @@ use crate::{
         photo::Error as StorageError,
     },
     models::{
+        collection::{self, HomepageCoverage},
         exif_meta::{
             CameraMaker, ExifMeta, PhotographyDetails,
             db::Error as ExifError,
@@ -24,17 +25,29 @@ use itertools::Itertools;
 use sha2::{Digest, Sha256};
 use snafu::prelude::*;
 use sqlx::{SqliteConnection, SqlitePool};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-pub struct PhotoUpload<'a> {
-    pub source: &'a Path,
-    pub exif: &'a [ExifData],
+pub struct PhotoUpload {
+    pub path: PathBuf,
+    pub exif: Vec<ExifData>,
     pub prepared: PreparedPhoto,
 }
 
 pub enum UploadTarget {
-    New { title: String, tags: Vec<String> },
-    Replace { id: String },
+    New {
+        title: String,
+        tags: Vec<String>,
+    },
+    Replace {
+        id: String,
+        allow_empty_homepage: bool,
+    },
+}
+
+#[must_use]
+pub enum UploadOutcome {
+    Uploaded(String),
+    NeedsHomepageConfirmation(PhotoUpload),
 }
 
 pub fn parse_upload_tags(tags: &str) -> Vec<String> {
@@ -48,15 +61,12 @@ pub fn parse_upload_tags(tags: &str) -> Vec<String> {
 pub async fn upload_photo(
     pool: &SqlitePool,
     storage: &S3,
-    upload: PhotoUpload<'_>,
+    upload: PhotoUpload,
     target: UploadTarget,
     recipe_name: impl FnOnce() -> Option<String>,
-) -> Result<String, Error> {
-    let PhotoUpload {
-        source,
-        exif,
-        prepared,
-    } = upload;
+) -> Result<UploadOutcome, Error> {
+    let source = upload.path.as_path();
+    let orientation = upload.prepared.orientation;
     let mut tx = pool.begin().await.context(TransactionSnafu)?;
 
     let (mut photo, new_tags) = match target {
@@ -68,20 +78,32 @@ pub async fn upload_photo(
                     .is_none(),
                 PhotoExistsSnafu { path: source },
             );
-            let photo = Photo::new(title, source, prepared.orientation).context(PhotoInputSnafu)?;
+            let photo = Photo::new(title, source, orientation).context(PhotoInputSnafu)?;
             (photo, Some(tags))
         }
-        UploadTarget::Replace { id } => {
+        UploadTarget::Replace {
+            id,
+            allow_empty_homepage,
+        } => {
             let mut photo = Photo::find_by_id(&mut tx, &id)
                 .await
                 .context(CatalogSnafu)?;
+            if !allow_empty_homepage
+                && HomepageCoverage::read(&mut tx)
+                    .await
+                    .context(HomepageSnafu)?
+                    .loses_last_landscape(&id, Some(orientation))
+            {
+                return Ok(UploadOutcome::NeedsHomepageConfirmation(upload));
+            }
             photo
-                .update_file(source, &prepared.orientation)
+                .update_file(source, &orientation)
                 .context(PhotoInputSnafu)?;
             (photo, None)
         }
     };
-    photo.set_blurhash(prepared.blurhash);
+    let exif = upload.exif.as_slice();
+    photo.set_blurhash(upload.prepared.blurhash);
 
     let details = PhotographyDetails::try_from_exif(exif).context(PhotographySnafu)?;
     let recipe = find_or_save_recipe(&mut tx, exif, details.camera_maker, recipe_name).await?;
@@ -98,9 +120,9 @@ pub async fn upload_photo(
         exif.replace(&mut tx).await.context(ExifSnafu)?;
     }
 
-    transfer_and_record(&mut tx, storage, &photo, prepared.variants).await?;
+    transfer_and_record(&mut tx, storage, &photo, upload.prepared.variants).await?;
     tx.commit().await.context(TransactionSnafu)?;
-    Ok(photo.id)
+    Ok(UploadOutcome::Uploaded(photo.id))
 }
 
 async fn find_or_save_recipe(
@@ -176,6 +198,8 @@ async fn transfer_and_record(
 
 #[derive(Debug, Snafu)]
 pub enum Error {
+    #[snafu(display("{source}"))]
+    Homepage { source: collection::Error },
     #[snafu(display("Failed to manage photo catalog transaction: {source}"))]
     Transaction { source: sqlx::Error },
     #[snafu(display("Photo with path {} already exists", path.display()))]

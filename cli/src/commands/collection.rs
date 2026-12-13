@@ -17,6 +17,14 @@ pub enum Command {
     },
     /// List collections in navigation order as JSON.
     List,
+    /// Choose the homepage collection without changing navigation order.
+    SetLanding {
+        #[arg(long)]
+        slug: String,
+        /// Confirm that the homepage can be left without landscape photos.
+        #[arg(long)]
+        allow_empty_homepage: bool,
+    },
     /// Move an existing collection to a new navigation position.
     Reorder {
         #[arg(long)]
@@ -39,6 +47,10 @@ pub async fn run(
             position,
         } => Collection::create(conn, &title, &slug, &source_tag, position).await?,
         Command::List => println!("{}", serde_json::to_string(&Collection::list(conn).await?)?),
+        Command::SetLanding {
+            slug,
+            allow_empty_homepage,
+        } => Collection::set_landing(conn, &slug, allow_empty_homepage).await?,
         Command::Reorder { slug, position } => Collection::reorder(conn, &slug, position).await?,
     }
     Ok(())
