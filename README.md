@@ -151,7 +151,7 @@ but it does not undo objects that S3 already accepted.
 ### Manage local collections on macOS
 
 From the repository root, choose the catalog and S3 target together. Apply the
-catalog migrations before the first launch.
+[catalog migrations](#database) before the first launch.
 
 ```sh
 ./scripts/unix/run.desktop.sh                 # api/development.db, development bucket
@@ -307,19 +307,19 @@ SQLX_OFFLINE=true cargo test --locked -p web-victorhqc-com --test public_collect
 
 ## Database
 
-Add a new migration
+From the repository root, apply pending migrations to the same local SQLite
+catalog used by `run.desktop.sh`. SQLx creates the catalog if it doesn't exist.
 
 ```sh
-# Move into the core directory
-cd ./core
-
-sqlx migrate add -r <name>
+./scripts/unix/run.migrations.sh       # api/development.db (same as dev)
+./scripts/unix/run.migrations.sh prod  # api/api_victorhqc_com.db
 ```
 
-Run migrations again
+Add a new migration:
 
 ```sh
-sqlx migrate run
+cd ./core
+sqlx migrate add -r <name>
 ```
 
 Note that when adding a new query, the following needs to run
