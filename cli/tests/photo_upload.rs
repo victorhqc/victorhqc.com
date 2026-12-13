@@ -374,6 +374,47 @@ mod transfers {
     }
 
     #[tokio::test]
+    async fn distinguish_editorial_changes_from_replacements_records_the_uploaded_sm_jpeg() {
+        use sha2::{Digest, Sha256};
+
+        let catalog = Catalog::new().await;
+        let (id, original) = upload_fixture(&catalog).await;
+        let digest = async || {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT sha256 FROM photo_variant_measurements
+                 WHERE photo_id = ? AND size = 'Sm' AND format = 'Jpeg'",
+            )
+            .bind(&id)
+            .fetch_one(&catalog.pool)
+            .await
+            .unwrap()
+        };
+        let uploaded = |transfer: &Transfer| {
+            let sm = transfer
+                .requests
+                .iter()
+                .find(|r| r.key == format!("{id}_Sm"))
+                .unwrap();
+            Sha256::digest(&sm.body).to_vec()
+        };
+        let before = uploaded(&original);
+        assert_eq!(digest().await, before);
+        catalog.source("source.jpg", 8, 12);
+        let args = ["re-upload", "--id", &id, "--source", "source.jpg"];
+        let failed = catalog.transfer(&args, None, Some(REJECTED_SUFFIX)).await;
+        assert_transfer_failure(&failed.output, &failed.requests);
+        assert_eq!(digest().await, before);
+        let replacement = catalog.transfer(&args, None, None).await;
+        assert!(
+            replacement.output.status.success(),
+            "{:?}",
+            replacement.output
+        );
+        assert_ne!(uploaded(&replacement), before);
+        assert_eq!(digest().await, uploaded(&replacement));
+    }
+
+    #[tokio::test]
     async fn upload_a_new_photo_without_prompts() {
         let catalog = Catalog::new().await;
         let (id, transfer) = upload_fixture(&catalog).await;

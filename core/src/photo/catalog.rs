@@ -22,6 +22,7 @@ impl From<&PreparedVariant> for VariantMeasurements {
 pub struct CatalogVariant {
     pub variant: ImageVariant,
     pub measurements: Option<VariantMeasurements>,
+    pub sha256: Option<Vec<u8>>,
 }
 
 pub async fn inspect_photo(
@@ -29,6 +30,13 @@ pub async fn inspect_photo(
     id: &str,
 ) -> Result<Vec<CatalogVariant>, db::Error> {
     let photo = Photo::find_by_id(conn, id).await?;
+    inspect_variants(conn, &photo).await
+}
+
+pub async fn inspect_variants(
+    conn: &mut SqliteConnection,
+    photo: &Photo,
+) -> Result<Vec<CatalogVariant>, db::Error> {
     let rows = photo.find_variant_measurements(conn).await?;
 
     Ok(ImageVariant::expected()
@@ -39,6 +47,7 @@ pub async fn inspect_photo(
             CatalogVariant {
                 variant,
                 measurements: measurements.map(|row| row.measurements),
+                sha256: measurements.and_then(|row| row.sha256.clone()),
             }
         })
         .collect())

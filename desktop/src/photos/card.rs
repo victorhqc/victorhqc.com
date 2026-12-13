@@ -14,8 +14,10 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub(super) struct PhotoCard {
     pub(super) photo: Photo,
+    pub(super) sm_digest: Option<Vec<u8>>,
     tags: Vec<String>,
 }
 
@@ -24,6 +26,7 @@ impl PhotoCard {
 
     pub(super) async fn load(conn: &mut SqliteConnection) -> gpui_kit::Result<Vec<Self>> {
         let photos = Photo::find_all(conn, None).await?;
+        let mut digests = Photo::sm_jpeg_digests(conn).await?;
         let mut tags_by_photo: HashMap<String, Vec<String>> = HashMap::new();
         for photos in photos.chunks(500) {
             let ids = photos.iter().map(|photo| photo.id.clone()).collect();
@@ -38,7 +41,11 @@ impl PhotoCard {
                 let mut tags = tags_by_photo.remove(&photo.id).unwrap_or_default();
                 tags.sort_unstable();
                 tags.dedup();
-                Self { photo, tags }
+                Self {
+                    sm_digest: digests.remove(&photo.id),
+                    photo,
+                    tags,
+                }
             })
             .collect())
     }
