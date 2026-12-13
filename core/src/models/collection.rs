@@ -1,5 +1,5 @@
 use super::{
-    photo::{self, Photo},
+    photo::{self, Orientation, Photo},
     tag::{self, Tag},
 };
 use serde::Serialize;
@@ -13,6 +13,45 @@ pub struct Collection {
     pub navigation_position: i64,
     pub source_tag: String,
     pub is_landing: bool,
+}
+
+pub struct HomepageCoverage {
+    slug: String,
+    empty: bool,
+    landscapes: std::collections::HashSet<String>,
+}
+
+impl HomepageCoverage {
+    pub async fn read(conn: &mut SqliteConnection) -> Result<Self, Error> {
+        let landing = sqlx::query_as::<_, Collection>(
+            "SELECT slug, title, navigation_position, source_tag, is_landing
+             FROM collections WHERE is_landing",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .context(LandingSnafu)?;
+        let members = landing.members(conn, None).await?;
+        Ok(Self {
+            slug: landing.slug,
+            empty: members.is_empty(),
+            landscapes: members
+                .into_iter()
+                .filter(|p| p.orientation == Orientation::Landscape)
+                .map(|p| p.id)
+                .collect(),
+        })
+    }
+
+    pub fn requires_confirmation(&self, proposed: &Self) -> bool {
+        (self.slug != proposed.slug && proposed.empty)
+            || (!self.landscapes.is_empty() && proposed.landscapes.is_empty())
+    }
+
+    pub fn loses_last_landscape(&self, id: &str, proposed_membership: Option<Orientation>) -> bool {
+        proposed_membership != Some(Orientation::Landscape)
+            && self.landscapes.len() == 1
+            && self.landscapes.contains(id)
+    }
 }
 
 impl Collection {
@@ -142,6 +181,37 @@ impl Collection {
         tx.commit().await.context(ReorderSnafu)
     }
 
+    pub async fn set_landing(
+        conn: &mut SqliteConnection,
+        slug: &str,
+        allow_empty_homepage: bool,
+    ) -> Result<(), Error> {
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .context(LandingSnafu)?;
+        let before = HomepageCoverage::read(&mut tx).await?;
+        if before.slug == slug {
+            return Ok(());
+        }
+        sqlx::query("UPDATE collections SET is_landing = FALSE WHERE is_landing")
+            .execute(&mut *tx)
+            .await
+            .context(LandingSnafu)?;
+        let assigned = sqlx::query("UPDATE collections SET is_landing = TRUE WHERE slug = ?")
+            .bind(slug)
+            .execute(&mut *tx)
+            .await
+            .context(LandingSnafu)?;
+        ensure!(assigned.rows_affected() == 1, SlugNotFoundSnafu { slug });
+        let proposed = HomepageCoverage::read(&mut tx).await?;
+        ensure!(
+            allow_empty_homepage || !before.requires_confirmation(&proposed),
+            HomepageConfirmationSnafu
+        );
+        tx.commit().await.context(LandingSnafu)
+    }
+
     pub async fn list(conn: &mut SqliteConnection) -> Result<Vec<Self>, Error> {
         sqlx::query_as(
             "SELECT slug, title, navigation_position, source_tag, is_landing
@@ -191,6 +261,10 @@ pub enum Error {
     InvalidPosition { position: i64, count: i64 },
     #[snafu(display("Failed to reorder collections: {source}"))]
     Reorder { source: sqlx::Error },
+    #[snafu(display("Failed to change landing collection: {source}"))]
+    Landing { source: sqlx::Error },
+    #[snafu(display("The homepage would have no landscape photos."))]
+    HomepageConfirmation,
     #[snafu(display("No collection with slug '{slug}'"))]
     SlugNotFound { slug: String },
     #[snafu(display("Navigation position {position} is out of range (expected 0..={last})"))]
@@ -220,6 +294,27 @@ mod tests {
         Tag::new("travel".into()).save(&mut conn).await.unwrap();
         drop(conn);
         pool
+    }
+
+    #[sqlx::test]
+    async fn require_acknowledgment_before_losing_homepage_coverage_for_proposed_membership() {
+        let pool = catalog().await;
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql(
+            "UPDATE collections SET source_tag = 'travel' WHERE is_landing;
+             INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, deleted)
+             VALUES ('last', 'Last', 'last.jpg', 'JPEG', 0, 0, FALSE),
+                    ('removed', 'Removed', 'removed.jpg', 'JPEG', 0, 0, TRUE);
+             INSERT INTO photo_tags (id, tag_id, photo_id)
+             SELECT photos.id, tags.id, photos.id FROM photos CROSS JOIN tags WHERE tags.name = 'travel';",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let coverage = HomepageCoverage::read(&mut conn).await.unwrap();
+        assert!(coverage.loses_last_landscape("last", None));
+        assert!(!coverage.loses_last_landscape("other", None));
+        assert!(!coverage.loses_last_landscape("last", Some(Orientation::Landscape)));
     }
 
     #[sqlx::test]

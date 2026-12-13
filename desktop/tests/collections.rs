@@ -616,6 +616,154 @@ async fn drag_a_collection_into_place(cx: &mut TestAppContext) {
     );
 }
 
+fn choose_landing(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click("collection-street", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some(label));
+        menu.click(0usize, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn transfer_the_landing_designation(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "UPDATE collections SET source_tag = 'travel' WHERE is_landing;
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('cityscape', 'City', 'city.jpg', 'JPEG', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id)
+         VALUES ('one', 'city', 'cityscape'), ('two', 'tag-travel', 'cityscape');",
+    );
+    let mut expected = catalog.list();
+    let handle = catalog.open("en", cx).await;
+    choose_landing(handle, cx, "Set as landing collection");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.within("row-street").try_find("landing").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find("landing").value(), Some("Landing collection"));
+        assert_tag_order(window, &["travel", "street"]);
+        window.remove_window();
+    })
+    .unwrap();
+    expected[0]["is_landing"] = json!(false);
+    expected[1]["is_landing"] = json!(true);
+    assert_eq!(catalog.list(), expected);
+
+    let original = expected[0]["slug"].as_str().unwrap();
+    let output = catalog.cli(&["collection", "set-landing", "--slug", original]);
+    assert!(
+        output.is_empty(),
+        "set-landing wrote to stdout: {}",
+        String::from_utf8_lossy(&output)
+    );
+    let reopened = catalog.open("en", cx).await;
+    cx.update_window(reopened, |_, window, _| {
+        assert!(
+            window
+                .within(format!("row-{original}"))
+                .find("landing")
+                .visible()
+        );
+        assert_eq!(window.find_all("landing").len(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn require_acknowledgment_before_losing_homepage_coverage(cx: &mut TestAppContext) {
+    assert_landing_confirmation(cx, Catalog::new).await;
+}
+
+#[gpui_kit::test]
+async fn require_acknowledgment_before_losing_homepage_coverage_for_a_portrait_only_collection(
+    cx: &mut TestAppContext,
+) {
+    assert_landing_confirmation(cx, || {
+        let catalog = Catalog::new();
+        catalog.seed(
+            "UPDATE collections SET source_tag = 'travel' WHERE is_landing;
+             INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
+             INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, orientation)
+             VALUES ('view', 'View', 'view.jpg', 'JPEG', 0, 0, 'landscape'),
+                    ('face', 'Face', 'face.jpg', 'JPEG', 0, 0, 'portrait');
+             INSERT INTO photo_tags (id, tag_id, photo_id)
+             VALUES ('one', 'tag-travel', 'view'), ('two', 'city', 'face');",
+        );
+        catalog
+    })
+    .await;
+}
+
+async fn assert_landing_confirmation(cx: &mut TestAppContext, new_catalog: fn() -> Catalog) {
+    for (locale, action, warning, cancel, confirm, indicator) in [
+        (
+            "en",
+            "Set as landing collection",
+            "The homepage will have no landscape photos.",
+            "Cancel",
+            "Continue",
+            "Landing collection",
+        ),
+        (
+            "es-MX",
+            "Establecer como colección inicial",
+            "La página de inicio se quedará sin fotos horizontales.",
+            "Cancelar",
+            "Continuar",
+            "Colección inicial",
+        ),
+    ] {
+        let catalog = new_catalog();
+        let before = catalog.snapshot();
+        let handle = catalog.open(locale, cx).await;
+        let prompts = cx.clone();
+        for answer in [cancel, confirm] {
+            choose_landing(handle, cx, action);
+            cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+                assert!(
+                    window.within("row-street").try_find("landing").is_none(),
+                    "landing changed without confirmation"
+                );
+                assert!(
+                    window.try_find("catalog-error").is_none(),
+                    "expected confirmation, not a save error"
+                );
+                prompts.has_pending_prompt()
+            })
+            .await;
+            assert_eq!(cx.pending_prompt().unwrap().0, warning);
+            assert_eq!(catalog.snapshot(), before);
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            if answer == cancel {
+                assert_eq!(catalog.snapshot(), before);
+            }
+        }
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            window
+                .within("row-street")
+                .try_find("landing")
+                .is_some_and(|label| label.value() == Some(indicator))
+        })
+        .await;
+        let mut expected = before;
+        expected[0]["is_landing"] = json!(false);
+        expected[1]["is_landing"] = json!(true);
+        assert_eq!(catalog.snapshot(), expected);
+    }
+}
+
 fn assert_tag_order(window: &Window, expected: &[&str]) {
     let tags = window.find_all("catalog-tag");
     let actual: Vec<_> = tags.iter().map(|tag| tag.value().unwrap()).collect();

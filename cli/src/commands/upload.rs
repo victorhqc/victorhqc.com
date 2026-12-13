@@ -7,9 +7,10 @@ use crate::{
 };
 use core_victorhqc_com::{
     aws::S3,
+    models::collection,
     photo::{
         exiftool::read_metadata,
-        upload::{PhotoUpload, UploadTarget, parse_upload_tags, upload_photo},
+        upload::{PhotoUpload, UploadOutcome, UploadTarget, parse_upload_tags, upload_photo},
     },
     sqlx::SqlitePool,
 };
@@ -22,6 +23,7 @@ pub enum Request<'a> {
     },
     Replace {
         id: &'a str,
+        allow_empty_homepage: bool,
         non_interactive: bool,
         recipe_name: Option<String>,
     },
@@ -53,10 +55,14 @@ pub async fn run(
         }
         Request::Replace {
             id,
+            allow_empty_homepage,
             non_interactive,
             recipe_name,
         } => (
-            UploadTarget::Replace { id: id.to_owned() },
+            UploadTarget::Replace {
+                id: id.to_owned(),
+                allow_empty_homepage,
+            },
             !non_interactive,
             recipe_name,
         ),
@@ -65,12 +71,12 @@ pub async fn run(
     let prepared = finish_build(build).await?;
     print_prepared(&prepared)?;
 
-    let id = upload_photo(
+    let outcome = upload_photo(
         pool,
         s3,
         PhotoUpload {
-            source,
-            exif: &exif,
+            path: source.to_owned(),
+            exif,
             prepared,
         },
         target,
@@ -81,6 +87,9 @@ pub async fn run(
         },
     )
     .await?;
+    let UploadOutcome::Uploaded(id) = outcome else {
+        return Err(collection::Error::HomepageConfirmation.into());
+    };
     println!("Photo ID: {id}");
 
     Ok(())

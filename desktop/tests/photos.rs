@@ -8,7 +8,7 @@ mod scene;
 use core_victorhqc_com::{
     aws::image_size::{ImageSize, ImageType},
     db::migrate,
-    models::collection::Collection,
+    models::{collection::Collection, photo::Orientation},
     photo::prepare_photo,
     sqlx::{self, Connection, SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions},
 };
@@ -3032,6 +3032,131 @@ async fn assert_prepared_size_tooltip(
         );
     })
     .unwrap();
+}
+
+fn catalog_with_landing_landscape() -> Catalog {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    catalog.seed(
+        "INSERT INTO tags (id, name, created_at, updated_at)
+         SELECT 'tag', source_tag, 0, 0 FROM collections WHERE is_landing;
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link', 'tag', 'photo-1');",
+    );
+    fixture_exiftool(catalog.dir.path());
+    source_jpeg(catalog.dir.path(), "portrait.jpg", (8, 12));
+    catalog
+}
+
+async fn start_portrait_replacement(db_url: &str, cx: &mut TestAppContext) -> AnyWindowHandle {
+    let handle = open_photos(db_url, cx).await;
+    open_photo(handle, cx, "photo-1").await;
+    click(handle, cx, "replace-photo");
+    choose_source(handle, cx, env::current_dir().unwrap().join("portrait.jpg")).await;
+    click(handle, cx, "transfer-photo");
+    handle
+}
+
+#[gpui_kit::test]
+async fn check_replacement_before_transfer(cx: &mut TestAppContext) {
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let answer = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
+        let handle = start_portrait_replacement(&db_url, cx).await;
+        let prompts = cx.clone();
+        cx.wait_for(handle, Duration::from_secs(10), |window, _| {
+            assert!(
+                window.try_find("photo-error").is_none(),
+                "expected a homepage warning"
+            );
+            prompts.has_pending_prompt()
+        })
+        .await;
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "The homepage will have no landscape photos."
+        );
+        cx.simulate_prompt_answer(&answer);
+        wait_for(
+            handle,
+            cx,
+            if answer == "Cancel" {
+                "transfer-photo"
+            } else {
+                "replace-photo"
+            },
+        )
+        .await;
+        return;
+    }
+
+    let catalog = catalog_with_landing_landscape();
+    let test = "check_replacement_before_transfer";
+    let canceled = run_with_storage(&catalog, test, "Cancel", |_| None);
+    assert!(canceled.iter().all(|request| request.method == "GET"));
+    assert_eq!(catalog.only_photo().2, "old.jpg");
+    let confirmed = run_with_storage(&catalog, test, "Continue", |_| None);
+    assert_eq!(
+        confirmed.iter().filter(|r| r.method == "PUT").count(),
+        VARIANTS.len()
+    );
+    assert_eq!(catalog.only_photo().2, "portrait.jpg");
+}
+
+#[gpui_kit::test]
+async fn check_replacement_before_transfer_when_another_landing_landscape_remains(
+    cx: &mut TestAppContext,
+) {
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let handle = start_portrait_replacement(&db_url, cx).await;
+        let prompts = cx.clone();
+        cx.wait_for(handle, WAIT, |window, _| {
+            assert!(
+                !prompts.has_pending_prompt(),
+                "unexpected confirmation while another landing landscape remains"
+            );
+            assert!(window.try_find("photo-error").is_none());
+            window.try_find("replace-photo").is_some()
+        })
+        .await;
+        return;
+    }
+
+    let catalog = catalog_with_landing_landscape();
+    catalog.seed(
+        "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, orientation)
+         VALUES ('photo-2', 'Second', 'second.jpg', 'JPEG', 0, 0, 'landscape');
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('second', 'tag', 'photo-2');",
+    );
+    let requests = run_with_storage(
+        &catalog,
+        "check_replacement_before_transfer_when_another_landing_landscape_remains",
+        "replace",
+        |_| None,
+    );
+    assert_eq!(
+        requests.iter().filter(|r| r.method == "PUT").count(),
+        VARIANTS.len()
+    );
+    let mut members = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut conn = SqliteConnection::connect(&catalog.db_url).await.unwrap();
+        let landing = Collection::list(&mut conn)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|collection| collection.is_landing)
+            .unwrap();
+        landing.members(&mut conn, None).await.unwrap()
+    });
+    members.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(
+        members
+            .iter()
+            .map(|p| (p.id.as_str(), p.filename.as_str(), p.orientation))
+            .collect::<Vec<_>>(),
+        [
+            ("photo-1", "portrait.jpg", Orientation::Portrait),
+            ("photo-2", "second.jpg", Orientation::Landscape),
+        ]
+    );
 }
 
 const PARITY_TEST: &str = "measurements_remain_available_after_upload";

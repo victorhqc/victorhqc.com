@@ -1,3 +1,6 @@
+#[cfg(unix)]
+mod support;
+
 use core_victorhqc_com::{
     db::migrate,
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
@@ -465,6 +468,99 @@ mod transfers {
             .await
             .unwrap();
         assert_eq!(filename, "source.jpg");
+    }
+
+    #[tokio::test]
+    async fn check_replacement_before_transfer() {
+        let catalog = Catalog::new().await;
+        let (id, original) = upload_fixture(&catalog).await;
+        sqlx::query("UPDATE collections SET source_tag = 'travel' WHERE is_landing")
+            .execute(&catalog.pool)
+            .await
+            .unwrap();
+        catalog.source("portrait.jpg", 8, 12);
+        let mut args = vec![
+            "re-upload",
+            "--id",
+            &id,
+            "--source",
+            "portrait.jpg",
+            "--non-interactive",
+        ];
+        let denied = catalog.transfer(&args, None, None).await;
+        assert!(
+            denied.requests.is_empty(),
+            "transferred {} variants",
+            denied.requests.len()
+        );
+        support::assert_homepage_refusal(&denied.output);
+        assert_eq!(
+            inspect(&catalog, &id).await,
+            transferred_measurements(&original, &id)
+        );
+        let photo = async || {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT filename, orientation FROM photos WHERE id = ?",
+            )
+            .bind(&id)
+            .fetch_one(&catalog.pool)
+            .await
+            .unwrap()
+        };
+        assert_eq!(photo().await, ("source.jpg".into(), "landscape".into()));
+        args.push("--allow-empty-homepage");
+        let confirmed = catalog.transfer(&args, None, None).await;
+        let measurements = transferred_measurements(&confirmed, &id);
+        assert_eq!(
+            String::from_utf8_lossy(&denied.output.stdout),
+            measurements,
+            "expected only the prepared variant measurements, not an interactive prompt"
+        );
+        assert_eq!(inspect(&catalog, &id).await, measurements);
+        assert_eq!(photo().await, ("portrait.jpg".into(), "portrait".into()));
+    }
+
+    #[tokio::test]
+    async fn check_replacement_before_transfer_when_another_landing_landscape_remains() {
+        let catalog = Catalog::new().await;
+        catalog.seed_photo().await;
+        sqlx::raw_sql(
+            "INSERT INTO tags (id, name, created_at, updated_at)
+             SELECT 'landing', source_tag, 0, 0 FROM collections WHERE is_landing;
+             INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+             VALUES ('second', 'Second', 'second.jpg', 'JPEG', 0, 0);
+             INSERT INTO photo_tags (id, tag_id, photo_id)
+             VALUES ('a', 'landing', 'photo-1'), ('b', 'landing', 'second');",
+        )
+        .execute(&catalog.pool)
+        .await
+        .unwrap();
+        catalog.source("portrait.jpg", 8, 12);
+        let transfer = catalog
+            .transfer(
+                &[
+                    "re-upload",
+                    "--id",
+                    "photo-1",
+                    "--source",
+                    "portrait.jpg",
+                    "--non-interactive",
+                ],
+                None,
+                None,
+            )
+            .await;
+        let measurements = transferred_measurements(&transfer, "photo-1");
+        assert!(
+            transfer.output.stderr.is_empty(),
+            "unexpected warning: {}",
+            String::from_utf8_lossy(&transfer.output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&transfer.output.stdout),
+            format!("{measurements}Photo ID: photo-1\n")
+        );
+        assert_eq!(inspect(&catalog, "photo-1").await, measurements);
     }
 
     #[tokio::test]

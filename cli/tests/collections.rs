@@ -1,3 +1,5 @@
+mod support;
+
 use core_victorhqc_com::{
     db::migrate,
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
@@ -79,11 +81,101 @@ impl Catalog {
             .unwrap()
     }
 
+    fn set_landing(&self, slug: &str) -> Command {
+        self.command(&["collection", "set-landing", "--slug", slug])
+    }
+
     fn list(&self) -> Value {
         let output = self.command(&["collection", "list"]).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn transfer_the_landing_designation_without_reordering() {
+    let catalog = Catalog::new().await;
+    assert!(
+        catalog
+            .create("Travel", "trips", "travel", "1")
+            .status
+            .success()
+    );
+    let mut expected = catalog.list();
+
+    assert_no_s3_contact("set-landing", catalog.set_landing("trips")).await;
+    expected[0]["is_landing"] = json!(false);
+    expected[1]["is_landing"] = json!(true);
+    assert_eq!(catalog.list(), expected);
+}
+
+#[tokio::test]
+async fn require_acknowledgment_before_losing_homepage_coverage() {
+    let catalog = Catalog::new().await;
+    sqlx::raw_sql(
+        "UPDATE collections SET source_tag = 'travel';
+         INSERT INTO collections (slug, title, source_tag, navigation_position)
+         VALUES ('empty', 'Empty', 'retired', 1), ('people', 'People', 'people', 2);
+         INSERT INTO tags (id, name, created_at, updated_at, deleted)
+         VALUES ('faces', 'people', 0, 0, FALSE);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, orientation)
+         VALUES ('face', 'Face', 'face.jpg', 'JPEG', 0, 0, 'portrait');
+         INSERT INTO photo_tags (id, tag_id, photo_id)
+         VALUES ('link-2', 'faces', 'face'), ('link-3', 'tag-retired', 'photo-1');",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+
+    let before = catalog.list();
+    for slug in ["empty", "people"] {
+        let output = catalog.set_landing(slug).output().unwrap();
+        support::assert_homepage_refusal(&output);
+        assert!(output.stdout.is_empty(), "unexpected prompt: {output:?}");
+        assert_eq!(catalog.list(), before);
+    }
+    for (index, slug) in [(2, "people"), (1, "empty")] {
+        let confirmed = catalog
+            .set_landing(slug)
+            .arg("--allow-empty-homepage")
+            .output()
+            .unwrap();
+        assert!(confirmed.status.success(), "{confirmed:?}");
+        assert_eq!(catalog.list()[index]["is_landing"], true);
+    }
+}
+
+#[tokio::test]
+async fn keep_exactly_one_landing_collection_on_failure() {
+    let catalog = Catalog::new().await;
+    assert!(
+        catalog
+            .create("Travel", "trips", "travel", "1")
+            .status
+            .success()
+    );
+    let before = catalog.list();
+    sqlx::query(
+        "CREATE TRIGGER interrupt_change BEFORE UPDATE OF is_landing ON collections
+         WHEN NEW.is_landing AND NOT EXISTS (SELECT 1 FROM collections WHERE is_landing)
+         BEGIN SELECT RAISE(ABORT, 'interrupted transfer'); END",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+
+    for (slug, message) in [
+        ("trips", "interrupted transfer"),
+        ("missing", "No collection"),
+    ] {
+        let output = catalog.set_landing(slug).output().unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(message),
+            "{output:?}"
+        );
+        assert_eq!(catalog.list(), before);
     }
 }
 

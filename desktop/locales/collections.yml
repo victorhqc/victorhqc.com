@@ -50,6 +50,15 @@ collection_title:
 landing_collection:
   en: Landing collection
   es-MX: Colección inicial
+set_landing:
+  en: Set as landing collection
+  es-MX: Establecer como colección inicial
+empty_homepage:
+  en: The homepage will have no landscape photos.
+  es-MX: La página de inicio se quedará sin fotos horizontales.
+continue:
+  en: Continue
+  es-MX: Continuar
 catalog_url_missing:
   en: Set DATABASE_URL to the path of your SQLite catalog.
   es-MX: Configura DATABASE_URL con la ruta de tu catálogo de SQLite.
