@@ -1,18 +1,129 @@
-use super::PhotoCard;
+use super::{PhotoCard, PhotosView, layout::Layout};
 use gpui_kit::{
-    App, Div, IntoElement, ListAlignment, ListState, ParentElement, Pixels, Rems, Styled, Window,
-    base::ElementExt,
-    component::{h_flex, v_flex},
+    App, Div, InteractiveElement, IntoElement, ListAlignment, ListState, ParentElement, Pixels,
+    Rems, SharedString, Styled, Window,
+    base::{ElementExt, StyledExt},
+    component::{
+        ActiveTheme, IconName, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
+        label::Label,
+        v_flex,
+    },
     list, px, rems,
 };
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use rust_i18n::t;
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 const CARD_GAP: Rems = rems(0.75);
+
+#[derive(Clone)]
+struct Section {
+    id: SharedString,
+    title: Option<SharedString>,
+    indices: Rc<[usize]>,
+    collapsed: bool,
+}
+
+impl Section {
+    fn all(count: usize) -> Self {
+        Self {
+            id: "all".into(),
+            title: None,
+            indices: (0..count).collect(),
+            collapsed: false,
+        }
+    }
+
+    fn grouped(photos: &[PhotoCard], uncategorized: SharedString) -> Vec<Self> {
+        let mut groups = BTreeMap::new();
+        let mut other = Vec::new();
+        for (index, card) in photos.iter().enumerate() {
+            if card.membership.uncategorized() {
+                other.push(index);
+            }
+            for collection in &card.membership.collections {
+                groups
+                    .entry(collection)
+                    .or_insert_with(Vec::new)
+                    .push(index);
+            }
+        }
+        let mut sections: Vec<_> = groups
+            .into_iter()
+            .map(|(collection, indices)| Self {
+                id: format!("group-{}", collection.slug).into(),
+                title: Some(collection.title.clone().into()),
+                indices: indices.into(),
+                collapsed: false,
+            })
+            .collect();
+        if !other.is_empty() {
+            sections.push(Self {
+                id: "uncategorized".into(),
+                title: Some(uncategorized),
+                indices: other.into(),
+                collapsed: false,
+            });
+        }
+        sections
+    }
+
+    fn rows(&self, columns: usize) -> usize {
+        if self.collapsed {
+            return 1;
+        }
+        usize::from(self.title.is_some()) + self.indices.len().div_ceil(columns)
+    }
+
+    fn heading(
+        &self,
+        title: &SharedString,
+        locale: &'static str,
+        cx: &App,
+        toggle: impl Fn(&mut App) + 'static,
+    ) -> impl IntoElement {
+        let (icon, key) = if self.collapsed {
+            (IconName::ChevronRight, "expand_section")
+        } else {
+            (IconName::ChevronDown, "collapse_section")
+        };
+        let label = t!(key, locale = locale, title = title).into_owned();
+        h_flex()
+            .id(self.id.clone())
+            .gap_2()
+            .pb(CARD_GAP)
+            .child(
+                Button::new(format!("toggle-{}", self.id))
+                    .ghost()
+                    .small()
+                    .icon(icon)
+                    .aria_expanded(!self.collapsed)
+                    .accessibility_label(label.clone())
+                    .tooltip(label)
+                    .on_click(move |_, _, cx| toggle(cx)),
+            )
+            .child(
+                Label::new(title.clone())
+                    .id("section-title")
+                    .min_w_0()
+                    .truncate()
+                    .font_semibold(),
+            )
+            .child(
+                Label::new(self.indices.len().to_string())
+                    .id("section-count")
+                    .flex_shrink_0()
+                    .text_color(cx.theme().muted_foreground),
+            )
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct PhotoGrid {
     rows: ListState,
     columns: Rc<Cell<usize>>,
+    sections: Rc<[Section]>,
 }
 
 impl PhotoGrid {
@@ -20,21 +131,66 @@ impl PhotoGrid {
         Self {
             rows: ListState::new(0, ListAlignment::Top, px(128.)),
             columns: Rc::new(Cell::new(1)),
+            sections: Rc::default(),
         }
     }
 
-    pub(super) fn reset(&self, count: usize) {
-        self.rows.reset(count.div_ceil(self.columns.get()));
+    pub(super) fn reset(
+        &mut self,
+        layout: Layout,
+        photos: &[PhotoCard],
+        uncategorized: SharedString,
+    ) {
+        self.sections = match layout {
+            Layout::All => Rc::new([Section::all(photos.len())]),
+            Layout::ByCollection => Section::grouped(photos, uncategorized).into(),
+        };
+        self.reset_rows();
     }
 
-    fn reflow(&self, count: usize, width: Pixels, gap: Pixels) {
+    fn reset_rows(&self) {
+        self.rows.reset(self.rows_before(self.sections.len()));
+    }
+
+    fn rows_before(&self, index: usize) -> usize {
+        self.sections[..index]
+            .iter()
+            .map(|section| section.rows(self.columns.get()))
+            .sum()
+    }
+
+    fn toggle(&mut self, index: usize) {
+        let columns = self.columns.get();
+        let first = self.rows_before(index);
+        let section = &mut Rc::make_mut(&mut self.sections)[index];
+        let end = first + section.rows(columns);
+        section.collapsed = !section.collapsed;
+        self.rows.splice(first + 1..end, section.rows(columns) - 1);
+    }
+
+    fn locate(&self, mut row: usize, columns: usize) -> (usize, usize) {
+        for (index, section) in self.sections.iter().enumerate() {
+            let rows = section.rows(columns);
+            if row < rows {
+                return (index, row);
+            }
+            row -= rows;
+        }
+        (self.sections.len(), 0)
+    }
+
+    fn reflow(&self, width: Pixels, gap: Pixels) {
         let columns = (((width + gap) / (PhotoCard::WIDTH + gap)) as usize).max(1);
         let previous = self.columns.replace(columns);
         if previous != columns {
             let mut top = self.rows.logical_scroll_top();
-            let first_photo = top.item_ix * previous;
-            top.item_ix = first_photo / columns;
-            self.reset(count);
+            let (index, row) = self.locate(top.item_ix, previous);
+            top.item_ix = self.rows_before(index);
+            if row > 0 {
+                let heading = usize::from(self.sections[index].title.is_some());
+                top.item_ix += heading + (row - heading) * previous / columns;
+            }
+            self.reset_rows();
             self.rows.scroll_to(top);
         }
     }
@@ -42,11 +198,13 @@ impl PhotoGrid {
     pub(super) fn render(
         &self,
         photos: Arc<[PhotoCard]>,
+        locale: &'static str,
+        cx: &mut gpui_kit::Context<PhotosView>,
         render_card: impl Fn(&PhotoCard, &mut Window, &mut App) -> Div + 'static,
     ) -> impl IntoElement {
         let grid = self.clone();
-        let columns = self.columns.clone();
-        let count = photos.len();
+        let content = self.clone();
+        let view = cx.weak_entity();
 
         v_flex()
             .flex_1()
@@ -54,19 +212,38 @@ impl PhotoGrid {
             // GPUI prepaints children in order. Update row counts before the list requests any rows.
             .on_prepaint(move |bounds, window, _| {
                 let gap = CARD_GAP.to_pixels(window.rem_size());
-                grid.reflow(count, bounds.size.width, gap);
+                grid.reflow(bounds.size.width, gap);
             })
             .child(
                 list(self.rows.clone(), move |index, window, cx| {
-                    let columns = columns.get();
-                    let start = index * columns;
-                    let row = &photos[start..(start + columns).min(count)];
+                    let columns = content.columns.get();
+                    let (section_index, row) = content.locate(index, columns);
+                    let section = &content.sections[section_index];
+                    if row == 0
+                        && let Some(title) = &section.title
+                    {
+                        let view = view.clone();
+                        return section
+                            .heading(title, locale, cx, move |cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.grid.toggle(section_index);
+                                    cx.notify();
+                                });
+                            })
+                            .into_any_element();
+                    }
+                    let start = (row - usize::from(section.title.is_some())) * columns;
+                    let row = &section.indices[start..(start + columns).min(section.indices.len())];
                     h_flex()
+                        .id(format!("{}-row-{start}", section.id))
                         .w_full()
                         .items_start()
                         .gap(CARD_GAP)
                         .pb(CARD_GAP)
-                        .children(row.iter().map(|card| render_card(card, window, cx)))
+                        .children(
+                            row.iter()
+                                .map(|&index| render_card(&photos[index], window, cx)),
+                        )
                         .into_any_element()
                 })
                 .flex_1()
@@ -82,17 +259,46 @@ mod tests {
 
     #[test]
     fn keep_every_photo_reachable_after_reflow_of_the_last_row() {
-        let grid = PhotoGrid::new();
-        grid.reset(13);
+        let mut grid = PhotoGrid::new();
+        grid.sections = Rc::new([Section::all(13)]);
+        grid.reset_rows();
         grid.rows.scroll_to(ListOffset {
             item_ix: 12,
             offset_in_item: px(0.),
         });
 
         for (width, rows) in [(840., 5), (839., 7), (0., 13), (1408., 3)] {
-            grid.reflow(13, px(width), px(12.));
+            grid.reflow(px(width), px(12.));
             assert_eq!(grid.rows.item_count(), rows);
             assert_eq!(grid.rows.logical_scroll_top().item_ix, rows - 1);
         }
+    }
+
+    #[test]
+    fn collapse_a_section_without_editing_it_reflows_later_sections_around_the_visible_photo() {
+        let mut grid = PhotoGrid::new();
+        grid.sections = ["first", "middle", "last"]
+            .map(|name| Section {
+                title: Some(name.into()),
+                id: name.into(),
+                ..Section::all(5)
+            })
+            .into();
+        grid.reset_rows();
+        grid.toggle(1);
+        grid.rows.scroll_to(ListOffset {
+            item_ix: 12,
+            offset_in_item: px(7.),
+        });
+
+        for (width, count, top) in [(840., 7, 6), (0., 13, 11)] {
+            grid.reflow(px(width), px(12.));
+            assert_eq!(grid.rows.item_count(), count);
+            assert_eq!(grid.rows.logical_scroll_top().item_ix, top);
+            assert_eq!(grid.rows.logical_scroll_top().offset_in_item, px(7.));
+        }
+        grid.toggle(1);
+        assert_eq!(grid.rows.item_count(), 18);
+        assert_eq!(grid.rows.logical_scroll_top().item_ix, 16);
     }
 }
