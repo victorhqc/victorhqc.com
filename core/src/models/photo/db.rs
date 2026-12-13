@@ -19,6 +19,7 @@ pub use measurements::VariantMeasurements;
 struct DBPhoto {
     id: String,
     title: String,
+    description: Option<String>,
     filename: String,
     filetype: String,
     orientation: String,
@@ -31,15 +32,8 @@ struct DBPhoto {
 #[derive(FromRow)]
 struct DBTagPhoto {
     tag_id: String,
-    id: String,
-    title: String,
-    filename: String,
-    filetype: String,
-    orientation: String,
-    blurhash: Option<String>,
-    created_at: Timestamp,
-    updated_at: Timestamp,
-    deleted: bool,
+    #[sqlx(flatten)]
+    photo: DBPhoto,
 }
 
 impl Photo {
@@ -78,10 +72,22 @@ impl Photo {
         insert(conn, photo).await
     }
 
-    pub async fn update(&self, conn: &mut SqliteConnection) -> Result<(), Error> {
-        let photo: DBPhoto = self.into();
-
-        update(conn, photo).await
+    pub(crate) async fn save_replacement(&self, conn: &mut SqliteConnection) -> Result<(), Error> {
+        let filetype = self.filetype.to_string();
+        let orientation = self.orientation.to_string();
+        sqlx::query!(
+            "UPDATE photos SET filename = ?, filetype = ?, orientation = ?, blurhash = ?,
+             updated_at = unixepoch() WHERE id = ? AND NOT deleted",
+            self.filename,
+            filetype,
+            orientation,
+            self.blurhash,
+            self.id,
+        )
+        .execute(conn)
+        .await
+        .context(SqlxSnafu)?;
+        Ok(())
     }
 
     pub async fn save_tags(
@@ -108,6 +114,7 @@ async fn find_by_id(conn: &mut SqliteConnection, id: &str) -> Result<Photo, Erro
     SELECT
         id,
         title,
+        description,
         filename,
         filetype,
         orientation,
@@ -144,6 +151,7 @@ async fn find_by_filename(
     SELECT
         id,
         title,
+        description,
         filename,
         filetype,
         orientation,
@@ -182,7 +190,7 @@ async fn find_all(
             sqlx::query_as!(
                 DBPhoto,
                 r#"
-                SELECT id, title, filename, filetype, orientation, blurhash,
+                SELECT id, title, description, filename, filetype, orientation, blurhash,
                        created_at, updated_at, deleted
                 FROM photos AS p
                 WHERE deleted = false AND orientation = ?
@@ -197,7 +205,7 @@ async fn find_all(
         None => sqlx::query_as!(
             DBPhoto,
             r#"
-                SELECT id, title, filename, filetype, orientation, blurhash,
+                SELECT id, title, description, filename, filetype, orientation, blurhash,
                        created_at, updated_at, deleted
                 FROM photos AS p
                 WHERE deleted = false
@@ -228,6 +236,7 @@ async fn find_by_tag_ids(
         tag_id,
         p.id,
         title,
+        description,
         filename,
         filetype,
         orientation,
@@ -256,28 +265,10 @@ async fn find_by_tag_ids(
 
     let photos = query.fetch_all(conn).await.context(SqlxSnafu)?;
 
-    let photos: Vec<(String, Photo)> = photos
+    photos
         .into_iter()
-        .map(|p| {
-            (
-                p.tag_id,
-                DBPhoto {
-                    id: p.id,
-                    title: p.title,
-                    filename: p.filename,
-                    filetype: p.filetype,
-                    orientation: p.orientation,
-                    blurhash: p.blurhash,
-                    created_at: p.created_at,
-                    updated_at: p.updated_at,
-                    deleted: p.deleted,
-                },
-            )
-        })
-        .map(|(id, t)| (id, t.try_into().unwrap()))
-        .collect();
-
-    Ok(photos)
+        .map(|row| Ok((row.tag_id, row.photo.try_into()?)))
+        .collect()
 }
 
 async fn find_by_tag_ids_and_orientation(
@@ -295,6 +286,7 @@ async fn find_by_tag_ids_and_orientation(
         tag_id,
         p.id,
         title,
+        description,
         filename,
         filetype,
         orientation,
@@ -325,28 +317,10 @@ async fn find_by_tag_ids_and_orientation(
 
     let photos = query.fetch_all(conn).await.context(SqlxSnafu)?;
 
-    let photos: Vec<(String, Photo)> = photos
+    photos
         .into_iter()
-        .map(|p| {
-            (
-                p.tag_id,
-                DBPhoto {
-                    id: p.id,
-                    title: p.title,
-                    filename: p.filename,
-                    filetype: p.filetype,
-                    orientation: p.orientation,
-                    blurhash: p.blurhash,
-                    created_at: p.created_at,
-                    updated_at: p.updated_at,
-                    deleted: p.deleted,
-                },
-            )
-        })
-        .map(|(id, t)| (id, t.try_into().unwrap()))
-        .collect();
-
-    Ok(photos)
+        .map(|row| Ok((row.tag_id, row.photo.try_into()?)))
+        .collect()
 }
 
 async fn insert(conn: &mut SqliteConnection, photo: DBPhoto) -> Result<String, Error> {
@@ -354,11 +328,12 @@ async fn insert(conn: &mut SqliteConnection, photo: DBPhoto) -> Result<String, E
 
     sqlx::query!(
         r#"
-    INSERT INTO photos (id, title, filename, filetype, orientation, blurhash, created_at, updated_at, deleted)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO photos (id, title, description, filename, filetype, orientation, blurhash, created_at, updated_at, deleted)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     "#,
         photo.id,
         photo.title,
+        photo.description,
         photo.filename,
         photo.filetype,
         photo.orientation,
@@ -372,36 +347,6 @@ async fn insert(conn: &mut SqliteConnection, photo: DBPhoto) -> Result<String, E
     .context(SqlxSnafu)?;
 
     Ok(id)
-}
-
-async fn update(conn: &mut SqliteConnection, photo: DBPhoto) -> Result<(), Error> {
-    sqlx::query!(
-        r#"
-    UPDATE photos
-    SET
-        title = ?,
-        filename = ?,
-        filetype = ?,
-        orientation = ?,
-        blurhash = ?,
-        updated_at = ?,
-        deleted = ?
-    WHERE id = ?
-    "#,
-        photo.title,
-        photo.filename,
-        photo.filetype,
-        photo.orientation,
-        photo.blurhash,
-        photo.updated_at,
-        photo.deleted,
-        photo.id,
-    )
-    .execute(conn)
-    .await
-    .context(SqlxSnafu)?;
-
-    Ok(())
 }
 
 async fn attach_tag(conn: &mut SqliteConnection, photo: &Photo, tag: &Tag) -> Result<(), Error> {
@@ -446,6 +391,7 @@ impl TryFrom<DBPhoto> for Photo {
         Ok(Photo {
             id: value.id,
             title: value.title,
+            description: value.description,
             filename: value.filename,
             filetype,
             orientation,
@@ -462,6 +408,7 @@ impl From<&Photo> for DBPhoto {
         DBPhoto {
             id: photo.id.clone(),
             title: photo.title.clone(),
+            description: photo.description.clone(),
             filename: photo.filename.clone(),
             filetype: photo.filetype.to_string(),
             orientation: photo.orientation.to_string(),

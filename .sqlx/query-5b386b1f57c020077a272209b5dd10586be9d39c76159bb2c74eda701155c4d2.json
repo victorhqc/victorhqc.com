@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n    SELECT\n        id,\n        title,\n        filename,\n        filetype,\n        orientation,\n        blurhash,\n        created_at,\n        updated_at,\n        deleted\n    FROM\n        photos\n    WHERE\n        deleted = false\n        AND filename = ?\n    ORDER BY\n        created_at ASC\n    ",
+  "query": "\n    SELECT\n        id,\n        title,\n        description,\n        filename,\n        filetype,\n        orientation,\n        blurhash,\n        created_at,\n        updated_at,\n        deleted\n    FROM\n        photos\n    WHERE\n        deleted = false\n        AND filename = ?\n    ORDER BY\n        created_at ASC\n    ",
   "describe": {
     "columns": [
       {
@@ -14,38 +14,43 @@
         "type_info": "Text"
       },
       {
-        "name": "filename",
+        "name": "description",
         "ordinal": 2,
         "type_info": "Text"
       },
       {
-        "name": "filetype",
+        "name": "filename",
         "ordinal": 3,
         "type_info": "Text"
       },
       {
-        "name": "orientation",
+        "name": "filetype",
         "ordinal": 4,
         "type_info": "Text"
       },
       {
-        "name": "blurhash",
+        "name": "orientation",
         "ordinal": 5,
         "type_info": "Text"
       },
       {
-        "name": "created_at",
+        "name": "blurhash",
         "ordinal": 6,
-        "type_info": "Datetime"
+        "type_info": "Text"
       },
       {
-        "name": "updated_at",
+        "name": "created_at",
         "ordinal": 7,
         "type_info": "Datetime"
       },
       {
-        "name": "deleted",
+        "name": "updated_at",
         "ordinal": 8,
+        "type_info": "Datetime"
+      },
+      {
+        "name": "deleted",
+        "ordinal": 9,
         "type_info": "Bool"
       }
     ],
@@ -55,6 +60,7 @@
     "nullable": [
       false,
       false,
+      true,
       false,
       false,
       false,
@@ -64,5 +70,5 @@
       false
     ]
   },
-  "hash": "00713719d70314ea1be8ea0fdf54f15f51b5ddfa049b5ca4c9b3b24f852e04e0"
+  "hash": "5b386b1f57c020077a272209b5dd10586be9d39c76159bb2c74eda701155c4d2"
 }

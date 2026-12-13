@@ -1,0 +1,12 @@
+{
+  "db_name": "SQLite",
+  "query": "\n    INSERT INTO photos (id, title, description, filename, filetype, orientation, blurhash, created_at, updated_at, deleted)\n    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)\n    ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Right": 10
+    },
+    "nullable": []
+  },
+  "hash": "a79269f27ff54e028c5607eed52705efa542991f90f955718f266cf18efb4918"
+}

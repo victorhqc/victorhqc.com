@@ -1,6 +1,6 @@
 {
   "db_name": "SQLite",
-  "query": "\n                SELECT id, title, filename, filetype, orientation, blurhash,\n                       created_at, updated_at, deleted\n                FROM photos AS p\n                WHERE deleted = false AND orientation = ?\n                ORDER BY created_at ASC\n                ",
+  "query": "\n    SELECT\n        id,\n        title,\n        description,\n        filename,\n        filetype,\n        orientation,\n        blurhash,\n        created_at,\n        updated_at,\n        deleted\n    FROM\n        photos\n    WHERE\n        deleted = false\n        AND id = ?\n    ORDER BY\n        created_at ASC\n    ",
   "describe": {
     "columns": [
       {
@@ -14,38 +14,43 @@
         "type_info": "Text"
       },
       {
-        "name": "filename",
+        "name": "description",
         "ordinal": 2,
         "type_info": "Text"
       },
       {
-        "name": "filetype",
+        "name": "filename",
         "ordinal": 3,
         "type_info": "Text"
       },
       {
-        "name": "orientation",
+        "name": "filetype",
         "ordinal": 4,
         "type_info": "Text"
       },
       {
-        "name": "blurhash",
+        "name": "orientation",
         "ordinal": 5,
         "type_info": "Text"
       },
       {
-        "name": "created_at",
+        "name": "blurhash",
         "ordinal": 6,
-        "type_info": "Datetime"
+        "type_info": "Text"
       },
       {
-        "name": "updated_at",
+        "name": "created_at",
         "ordinal": 7,
         "type_info": "Datetime"
       },
       {
-        "name": "deleted",
+        "name": "updated_at",
         "ordinal": 8,
+        "type_info": "Datetime"
+      },
+      {
+        "name": "deleted",
+        "ordinal": 9,
         "type_info": "Bool"
       }
     ],
@@ -55,6 +60,7 @@
     "nullable": [
       false,
       false,
+      true,
       false,
       false,
       false,
@@ -64,5 +70,5 @@
       false
     ]
   },
-  "hash": "fc558455dbb1172c4ca2e8e2928ef3ed195a1594c5e4a408979abfaf172fadfb"
+  "hash": "d3d594172b809eaeb02ad0ce9c2cc7fef8c6bf2fd3daa3a5ac737bc4d8467849"
 }
