@@ -341,23 +341,20 @@ to avoid problems caused by 3rd parties as much as possible.
 ./scripts/unix/web-dependencies.sh
 ```
 
-For local development, set this variable in the shell that runs Cargo:
+Start the API first, then run the website in another terminal with the same
+build profile. The launcher builds the website before starting it.
 
 ```sh
-export WEB_REUSE_REGEXES=true
+./scripts/unix/run.web.sh            # web 7879, API 7878
+./scripts/unix/run.web.sh --release  # web 9998, API 9999
 ```
 
-The web build then reuses `web/regexes.yaml` without a network request. If the
-file is missing or empty, the build downloads it. Unset the variable to fetch
-a fresh copy the next time the web build script runs.
-
-Make sure the API is running and then run the following
+`run.web.sh` reuses `web/regexes.yaml` unless it is missing or empty. Set
+`WEB_REUSE_REGEXES=false` to download a fresh copy. With Cargo or Bacon,
+set `WEB_REUSE_REGEXES=true` to reuse the file.
 
 ```sh
 # With hot reload
-bacon web
-
-# Or like this
 WEB_REUSE_REGEXES=true bacon web
 ```
 
@@ -416,14 +413,13 @@ cp stress-tests/benchmark.web.example.yml stress-tests/benchmark.web.yml
 
 ### How to run
 
-Start the API and website in separate terminals. `run.web.sh` expects the API
-on port 9999.
+Start the API and website in separate terminals. Use `--release` for both
+to match the benchmark URLs (API 9999, web 9998).
 
 ```sh
 ./scripts/unix/run.api.sh --release
 
-SQLX_OFFLINE=true cargo build --release --locked -p web-victorhqc-com
-./scripts/unix/run.web.sh
+./scripts/unix/run.web.sh --release
 ```
 
 Then run the stress tests
