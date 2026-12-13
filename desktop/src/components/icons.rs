@@ -11,6 +11,7 @@ pub(crate) enum DesktopIcon {
     RotateCw,
     Rows,
     LayoutGrid,
+    Search,
 }
 
 impl DesktopIcon {
@@ -28,6 +29,7 @@ impl DesktopIcon {
             DesktopIcon::RotateCw => include_bytes!("../../assets/icons/rotate-cw.svg"),
             DesktopIcon::Rows => include_bytes!("../../assets/icons/rows-3.svg"),
             DesktopIcon::LayoutGrid => include_bytes!("../../assets/icons/layout-grid.svg"),
+            DesktopIcon::Search => include_bytes!("../../assets/icons/search.svg"),
         }
     }
 }
@@ -57,6 +59,7 @@ mod tests {
             DesktopIcon::RotateCw,
             DesktopIcon::Rows,
             DesktopIcon::LayoutGrid,
+            DesktopIcon::Search,
         ]
         .map(|icon| {
             let image = renderer.render_single_frame(icon.svg(), 1.).unwrap();

@@ -7,6 +7,14 @@ pub(crate) use tag::compact_tag;
 use gpui_kit::{Context, PromptButton, PromptLevel, Window};
 use rust_i18n::t;
 
+pub(crate) fn fuzzy_match(value: &str, query: &str) -> bool {
+    let mut chars = value.chars().flat_map(char::to_lowercase);
+    query
+        .chars()
+        .flat_map(char::to_lowercase)
+        .all(|needle| chars.any(|ch| ch == needle))
+}
+
 pub(crate) fn confirm_empty_homepage<V: 'static>(
     locale: &str,
     window: &mut Window,

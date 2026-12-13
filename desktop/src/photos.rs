@@ -36,7 +36,7 @@ use gpui_kit::{
         alert::Alert,
         button::{Button, ButtonVariants},
         h_flex,
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
         label::Label,
         spinner::Spinner,
         v_flex,
@@ -212,6 +212,7 @@ pub(crate) struct PhotosView {
     db_url: String,
     locale: &'static str,
     photos: Arc<[PhotoCard]>,
+    search: Option<Entity<InputState>>,
     layout: Layout,
     grid: PhotoGrid,
     thumbnails: Rc<Thumbnails>,
@@ -219,6 +220,41 @@ pub(crate) struct PhotosView {
 }
 
 impl PhotosView {
+    pub(crate) fn is_list(&self) -> bool {
+        matches!(self.page, Page::List)
+    }
+
+    pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self.text("search_photos");
+
+        let field = self.search.get_or_insert_with(|| {
+            let field = cx.new(|cx| InputState::new(window, cx).placeholder(label));
+
+            cx.subscribe(&field, |view, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    view.reset_grid(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+
+            field
+        });
+
+        field.update(cx, |field, cx| field.focus(window, cx));
+
+        cx.notify();
+    }
+
+    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = self.search.take() {
+            if !field.read(cx).value().is_empty() {
+                self.reset_grid(cx);
+            }
+            cx.notify();
+        }
+    }
+
     pub(crate) fn is_detail(&self) -> bool {
         matches!(self.page, Page::Detail(_))
     }
@@ -227,6 +263,7 @@ impl PhotosView {
         let Page::Detail(Ok(detail)) = &self.page else {
             return None;
         };
+
         Some(
             v_flex()
                 .gap_1()
@@ -263,7 +300,7 @@ impl PhotosView {
             let _ = view.update_in(cx, |view, _, cx| {
                 view.page = match result {
                     Ok(photos) => {
-                        view.set_photos(photos);
+                        view.set_photos(photos, cx);
                         Page::List
                     }
                     Err(error) => {
@@ -280,6 +317,7 @@ impl PhotosView {
             db_url,
             locale,
             photos: Arc::default(),
+            search: None,
             layout: Layout::restore(cx),
             grid: PhotoGrid::new(),
             thumbnails: Rc::new(Thumbnails::configured(locale)),
@@ -287,14 +325,24 @@ impl PhotosView {
         }
     }
 
-    fn set_photos(&mut self, photos: Vec<PhotoCard>) {
+    fn set_photos(&mut self, photos: Vec<PhotoCard>, cx: &App) {
         self.photos = photos.into();
-        self.reset_grid();
+        self.reset_grid(cx);
     }
 
-    fn reset_grid(&mut self) {
-        self.grid
-            .reset(self.layout, &self.photos, self.text("uncategorized"));
+    fn reset_grid(&mut self, cx: &App) {
+        let query = self
+            .search
+            .as_ref()
+            .map(|field| field.read(cx).value())
+            .unwrap_or_default();
+
+        self.grid.reset(
+            self.layout,
+            &self.photos,
+            query.trim(),
+            self.text("uncategorized"),
+        );
     }
 
     pub(crate) fn refresh_memberships(
@@ -305,10 +353,12 @@ impl PhotosView {
         for card in Arc::make_mut(&mut self.photos) {
             card.membership.refresh(collections);
         }
+
         if let Page::Detail(Ok(detail)) = &mut self.page {
             detail.membership.refresh(collections);
         }
-        self.reset_grid();
+
+        self.reset_grid(cx);
         cx.notify();
     }
 
@@ -334,7 +384,7 @@ impl PhotosView {
                             card.photo = detail.photo.clone();
                             card.membership = detail.membership.clone();
                             card.sm_digest = detail.sm_digest().map(<[u8]>::to_vec);
-                            view.reset_grid();
+                            view.reset_grid(cx);
                         }
                         Ok(detail)
                     }
@@ -567,7 +617,7 @@ impl PhotosView {
                 view.page = Page::Detail(match result {
                     Ok((photos, detail)) => {
                         view.invalidate_changed_card(&detail, window, cx);
-                        view.set_photos(photos);
+                        view.set_photos(photos, cx);
                         Ok(detail)
                     }
                     Err(error) => {
@@ -760,6 +810,9 @@ impl PhotosView {
             .map(|content| {
                 if photos.is_empty() {
                     return content.child(Label::new(self.text("no_photos")));
+                }
+                if self.grid.is_empty() {
+                    return content.child(Label::new(self.text("no_photo_matches")));
                 }
                 content.child(
                     self.grid

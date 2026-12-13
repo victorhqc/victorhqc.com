@@ -1,5 +1,5 @@
 use super::membership::{self, Membership};
-use crate::thumbnails::Preview;
+use crate::{components::fuzzy_match, thumbnails::Preview};
 use core_victorhqc_com::{
     models::{collection::Collection, photo::Photo, tag::Tag},
     sqlx::SqliteConnection,
@@ -22,6 +22,19 @@ pub(super) struct PhotoCard {
 
 impl PhotoCard {
     pub(super) const WIDTH: Pixels = px(272.);
+
+    pub(super) fn matches(&self, query: &str) -> bool {
+        let photo = &self.photo;
+        query.is_empty()
+            || fuzzy_match(&photo.title, query)
+            || fuzzy_match(&photo.filename, query)
+            || fuzzy_match(&photo.id, query)
+            || photo
+                .description
+                .as_ref()
+                .is_some_and(|text| fuzzy_match(text, query))
+            || self.membership.matches(query)
+    }
 
     pub(super) async fn load(conn: &mut SqliteConnection) -> gpui_kit::Result<Vec<Self>> {
         let photos = Photo::find_all(conn, None).await?;

@@ -947,12 +947,248 @@ fn catalog_with_photo_sections() -> Catalog {
     catalog
 }
 
+#[gpui_kit::test]
+async fn find_a_photo_by_any_supported_field_offline(cx: &mut TestAppContext) {
+    const TEST: &str = "find_a_photo_by_any_supported_field_offline";
+    let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        let catalog = catalog_with_photo_sections();
+        catalog.seed(
+            "UPDATE photos SET title = 'Harbor lights', filename = 'DSC_492.jpg',
+                 description = 'At midnight' WHERE id = 'tagged';
+             UPDATE collections SET title = 'Analog' WHERE slug = 'film';",
+        );
+        catalog.run_isolated(TEST, "offline", None);
+        return;
+    };
+    assert!(env::var_os("AWS_BUCKET_NAME").is_none());
+    let handle = open_photos(&db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| window.press("cmd-f", cx))
+        .unwrap();
+    for (query, title) in [
+        ("HBLT", "Harbor lights"),
+        ("d492", "Harbor lights"),
+        ("photo-1", "An older photo"),
+        ("mdnght", "Harbor lights"),
+        ("flm", "Harbor lights"),
+        ("anlg", "Harbor lights"),
+        ("old", "An older photo"),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            window.press("cmd-a", cx);
+            window.input(query, cx);
+            assert_eq!(window.find("photo-search").value(), Some(query));
+        })
+        .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let results = window.find_all("photo-card-title");
+            assert_eq!(results.len(), 1, "query: {query}");
+            assert_eq!(results[0].value(), Some(title), "query: {query}");
+        })
+        .unwrap();
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find_all("photo-card-title").len(), 3);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn find_a_photo_by_any_supported_field_offline_no_results(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos_in(&catalog.db_url, "es-MX", cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("toggle-photo-search", cx);
+        window.input("zzz", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        for layout in ["all-photos", "by-collection"] {
+            window.click(layout, cx);
+            assert!(window.find_all("photo-card-title").is_empty());
+            assert!(window.find_all("section-title").is_empty());
+            assert!(
+                texts(window)
+                    .iter()
+                    .any(|text| text.text() == "No se encontraron fotos.")
+            );
+        }
+        window.click("toggle-photo-search", cx);
+        assert_eq!(
+            window.within("group-street").find("section-count").value(),
+            Some("2")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn filter_without_changing_the_layout(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(1032.), px(1300.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("by-collection", cx);
+        window.press("cmd-f", cx);
+        window.input("flm", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find_all("section-title").len(), 2);
+        for section in ["group-street", "group-film"] {
+            assert_eq!(
+                window.within(section).find("section-count").value(),
+                Some("1")
+            );
+            assert!(
+                window
+                    .within(format!("{section}-row-0"))
+                    .find("photo-tagged")
+                    .visible()
+            );
+        }
+        assert!(window.try_find("toggle-uncategorized").is_none());
+        assert_eq!(
+            window
+                .find_all("photo-card-title")
+                .iter()
+                .map(|title| title.value().unwrap())
+                .collect::<Vec<_>>(),
+            ["Tagged photo", "Tagged photo"]
+        );
+        window.click("all-photos", cx);
+        assert_eq!(window.find("photo-search").value(), Some("flm"));
+        assert_eq!(window.find_all("photo-card-title").len(), 1);
+        assert!(window.find("photo-tagged").visible());
+        window.press("escape", cx);
+        assert_eq!(window.find_all("photo-card-title").len(), 3);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn return_to_results(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_photo_grid();
+    catalog.seed("UPDATE photos SET title = 'Other' WHERE id = '8'");
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(820.), px(620.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("by-collection", cx);
+        window.press("cmd-f", cx);
+        window.input("pht", cx);
+    })
+    .unwrap();
+    let top = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for _ in 0..3 {
+                window.scroll(
+                    "photos-content",
+                    ScrollDelta::Pixels(point(px(0.), px(-200.))),
+                    cx,
+                );
+            }
+            let card = window.find("photo-9");
+            assert!(card.visible());
+            card.bounds().top()
+        })
+        .unwrap();
+    open_photo(handle, cx, "9").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("photo-search").is_none());
+        window.press("cmd-f", cx);
+        assert!(window.try_find("photo-search").is_none());
+        window.click("back-to-photos", cx);
+        assert_eq!(window.find("photo-search").value(), Some("pht"));
+        assert_eq!(window.find("by-collection").checked(), Some(true));
+        assert_eq!(window.find("photo-9").bounds().top(), top);
+        assert!(window.try_find("photo-8").is_none());
+        assert!(window.find("photo-7").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn open_refocus_and_close_search_with_the_icon(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos_in(&catalog.db_url, "es-MX", cx).await;
+    cx.simulate_window_resize(handle, size(px(620.), px(440.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for layout in ["all-photos", "by-collection"] {
+            window.click(layout, cx);
+            let button = window.within("title-bar").find("toggle-photo-search");
+            assert_eq!(button.label(), Some("Buscar fotos"));
+            window.click("toggle-photo-search", cx);
+            let field = window.within("title-bar").find("photo-search");
+            assert_eq!(field.focused(), Some(true));
+            assert_eq!(field.placeholder(), Some("Buscar fotos"));
+            assert!(field.bounds().size.width >= px(144.));
+            assert!(field.bounds().left() >= window.find("window-title").bounds().right());
+            assert!(window.find("by-collection").bounds().right() <= px(620.));
+            window.input("old", cx);
+            assert_eq!(
+                window.find("toggle-photo-search").label(),
+                Some("Cerrar búsqueda")
+            );
+            window.click("toggle-photo-search", cx);
+            assert!(window.try_find("photo-search").is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn open_refocus_and_close_search_with_the_keyboard(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("photo-search").is_none());
+        assert_eq!(
+            window.find("toggle-photo-search").label(),
+            Some("Search photos")
+        );
+        window.press("cmd-f", cx);
+        assert_eq!(window.find("photo-search").focused(), Some(true));
+        assert_eq!(window.find("photo-search").bounds().size.width, px(288.));
+        window.input("old", cx);
+        window.press("cmd-f", cx);
+        assert_eq!(window.find("photo-search").value(), Some("old"));
+        window.click("by-collection", cx);
+        window.press("tab", cx);
+        assert_eq!(window.find("photo-search").focused(), Some(false));
+        window.press("cmd-f", cx);
+        let field = window.find("photo-search");
+        assert_eq!(field.focused(), Some(true));
+        assert_eq!(field.value(), Some("old"));
+        window.press("escape", cx);
+        assert!(window.try_find("photo-search").is_none());
+        window.press("cmd-f", cx);
+        assert_eq!(window.find("photo-search").value().unwrap_or_default(), "");
+        window.click("new-photo", cx);
+        window.click("photo-upload-title", cx);
+        window.press("cmd-f", cx);
+        assert!(window.try_find("photo-search").is_none());
+        window.input("Draft", cx);
+        assert_eq!(window.find("photo-upload-title").value(), Some("Draft"));
+    })
+    .unwrap();
+}
+
 #[test]
 fn browse_all_photos() {
     let catalog = catalog_with_photo_sections();
     let recorder = SceneRecorder::default();
     let mut cx = recorder.app();
-    let [all, grouped] = recorder.reference_icons(
+    let [all, grouped, search] = recorder.reference_icons(
         &mut cx,
         [
             ("rows-3.svg", include_bytes!("../assets/icons/rows-3.svg")),
@@ -960,12 +1196,17 @@ fn browse_all_photos() {
                 "layout-grid.svg",
                 include_bytes!("../assets/icons/layout-grid.svg"),
             ),
+            ("search.svg", include_bytes!("../assets/icons/search.svg")),
         ],
     );
     let handle = open_recorded_photos(&catalog.db_url, &mut cx);
     cx.update_window(handle, |_, window, cx| {
         for _ in 0..2 {
-            for (id, expected) in [("all-photos", all), ("by-collection", grouped)] {
+            for (id, expected) in [
+                ("all-photos", all),
+                ("by-collection", grouped),
+                ("toggle-photo-search", search),
+            ] {
                 let control = window.within("title-bar").find(id);
                 assert_eq!(recorder.painted_tile(window, control.bounds()), expected);
             }
