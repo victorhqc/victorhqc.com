@@ -17,6 +17,13 @@ pub struct PhotosQueryInput {
 
 #[Object]
 impl PhotoQuery {
+    async fn deleted_photo_ids(&self, ctx: &Context<'_>) -> Result<Vec<ID>> {
+        let mut conn = get_conn(ctx).await?;
+        let ids = Photo::deleted_ids(&mut conn).await?;
+
+        Ok(ids.into_iter().map(ID).collect())
+    }
+
     pub async fn photo(&self, ctx: &Context<'_>, id: ID) -> Result<GqlPhoto> {
         let mut conn = get_conn(ctx).await?;
         let photo = Photo::find_by_id(&mut conn, &id).await?;

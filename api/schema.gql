@@ -149,6 +149,7 @@ input PhotosQueryInput {
 }
 
 type RootQuery {
+	deletedPhotoIds: [ID!]!
 	photo(id: ID!): Photo!
 	photos(input: PhotosQueryInput!): [Photo!]!
 	exifMeta(id: ID!): ExifMeta!

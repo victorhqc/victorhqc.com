@@ -13,6 +13,102 @@ const MOBILE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mob
 
 const OLD_LINK: &str = "/photography/street/street-middle";
 const UNCATEGORIZED: &str = "DELETE FROM photo_tags WHERE photo_id = 'street-middle';";
+const DELETED: &str = "INSERT INTO photo_tags (id, tag_id, photo_id)
+    VALUES ('shared', 'film', 'street-middle');
+    UPDATE photos SET deleted = TRUE WHERE id = 'street-middle';";
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn remove_deleted_photos_from_active_results() {
+    let site = Site::start(&format!(
+        "{DELETED} UPDATE photos SET orientation = 'portrait' WHERE id = 'street-later';"
+    ))
+    .await;
+    let assert_active = |photos: &Value, survivor: &str| {
+        let photos = photos.as_array().unwrap();
+        assert!(!photos.iter().any(|photo| photo["id"] == "street-middle"));
+        assert!(photos.iter().any(|photo| photo["id"] == survivor));
+    };
+    for (path, survivor) in [
+        ("photos", "street-earlier"),
+        ("photos/street", "street-earlier"),
+        ("photos/film", "film-earlier"),
+    ] {
+        let photos = site
+            .client
+            .get(format!("{}/v1/{path}", site.api_url))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_active(&photos, survivor);
+    }
+    let graphql = async |query: &str| {
+        site.client
+            .post(format!("{}/graphql", site.api_url))
+            .json(&json!({ "query": query }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let result = graphql(
+        r#"{
+            photos(input: {}) { id }
+            street: photos(input: {tag: "street"}) { id }
+            landscapes: photos(input: {orientation: LANDSCAPE}) { id }
+            streetLandscapes: photos(input: {tag: "street", orientation: LANDSCAPE}) { id }
+            collections { slug photos { id } }
+        }"#,
+    )
+    .await;
+    assert!(result["errors"].is_null(), "{result}");
+    let data = &result["data"];
+    assert_active(&data["photos"], "street-earlier");
+    assert_active(&data["street"], "street-earlier");
+    assert_active(&data["landscapes"], "street-earlier");
+    let landscapes = data["landscapes"].as_array().unwrap();
+    assert!(!landscapes.iter().any(|photo| photo["id"] == "street-later"));
+    assert_eq!(data["streetLandscapes"], json!([{"id": "street-earlier"}]));
+    for slug in ["street", "film"] {
+        let collection = data["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["slug"] == slug)
+            .unwrap();
+        assert_active(&collection["photos"], &format!("{slug}-earlier"));
+    }
+    let lookup = graphql(r#"{ photo(id: "street-middle") { id } }"#).await;
+    assert!(lookup["data"]["photo"].is_null(), "{lookup}");
+    assert_eq!(lookup["errors"][0]["path"], json!(["photo"]), "{lookup}");
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn redirect_deleted_photo_pages_permanently() {
+    let site = Site::start(DELETED).await;
+    for slug in ["street", "film"] {
+        let response = site
+            .get(&format!("/photography/{slug}/street-middle"))
+            .await;
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(response.headers()["location"], "/photography");
+
+        let unknown = site
+            .get(&format!("/photography/{slug}/never-existed"))
+            .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert!(!unknown.headers().contains_key("location"));
+    }
+}
 
 async fn assert_redirect(site: &Site, destination: &str) {
     let response = site.get(OLD_LINK).await;
@@ -155,16 +251,22 @@ async fn lose_and_regain_membership() {
     );
 }
 
-#[actix_web::test]
-#[ignore = "requires the API binary; see DEVELOPMENT.md"]
-async fn lose_and_regain_membership_keeps_direct_image_access() {
+const SM_IMAGE: &str = "small fixture image";
+const MD_IMAGE: &str = "medium fixture image";
+
+async fn site_with_uncategorized_image() -> (Site, actix_web::dev::ServerHandle) {
     use actix_web::{App, HttpServer, web};
 
     let storage = HttpServer::new(|| {
-        App::new().route(
-            "/test-photos/street-middle_Webp_Sm",
-            web::get().to(|| async { "fixture image" }),
-        )
+        App::new()
+            .route(
+                "/test-photos/street-middle_Webp_Sm",
+                web::get().to(|| async { SM_IMAGE }),
+            )
+            .route(
+                "/test-photos/street-middle_Webp_Md",
+                web::get().to(|| async { MD_IMAGE }),
+            )
     })
     .workers(1)
     .bind(("127.0.0.1", 0))
@@ -185,15 +287,75 @@ async fn lose_and_regain_membership_keeps_direct_image_access() {
     )
     .await
     .unwrap();
-    let response = site
-        .client
-        .get(format!("{}/v1/images/Sm/street-middle", site.api_url))
-        .send()
+    (site, handle)
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn lose_and_regain_membership_keeps_direct_image_access() {
+    let (site, handle) = site_with_uncategorized_image().await;
+    for (size, bytes) in [("Sm", SM_IMAGE), ("Md", MD_IMAGE)] {
+        let response = site
+            .client
+            .get(format!("{}/v1/images/{size}/street-middle", site.api_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{size}");
+        assert_eq!(response.headers()["content-type"], "image/webp");
+        assert_eq!(response.bytes().await.unwrap(), bytes);
+    }
+    handle.stop(false).await;
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn refuse_cached_and_uncached_image_requests() {
+    let (site, handle) = site_with_uncategorized_image().await;
+    let image = |path: &str| {
+        site.client
+            .get(format!("{}/v1/images/{path}", site.api_url))
+    };
+    let warm = "Sm/street-middle";
+    let cold = "Md/street-middle";
+    let response = image(warm).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let etag = response.headers()["etag"].clone();
+    assert_eq!(response.bytes().await.unwrap(), SM_IMAGE);
+    let conditional = |path: &str| image(path).header("If-None-Match", &etag);
+    assert_eq!(
+        conditional(warm).send().await.unwrap().status(),
+        StatusCode::NOT_MODIFIED
+    );
+
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(site.catalog_path()),
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE photos SET deleted = TRUE WHERE id = 'street-middle'")
+        .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()["content-type"], "image/webp");
-    assert_eq!(response.bytes().await.unwrap(), "fixture image");
+    for path in [warm, cold, "Sm/never-existed"] {
+        for request in [conditional(path), image(path)] {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(!response.headers().contains_key("etag"));
+            let body = response.bytes().await.unwrap();
+            assert_ne!(body, SM_IMAGE);
+            assert_ne!(body, MD_IMAGE);
+        }
+    }
+
+    sqlx::query("ALTER TABLE photos RENAME TO unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        conditional(warm).send().await.unwrap().status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
     handle.stop(false).await;
 }
 

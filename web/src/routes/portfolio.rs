@@ -144,6 +144,11 @@ pub async fn collection_photo(
                 format!("/photography/{name}/{id}")
             }
             PhotoFallback::Uncategorized => "/photography".to_string(),
+            PhotoFallback::Deleted => {
+                return Ok(HttpResponse::MovedPermanently()
+                    .insert_header((LOCATION, "/photography"))
+                    .finish());
+            }
             PhotoFallback::Unknown => return Err(Error::UnknownPhoto { id }.into()),
         };
         return Ok(HttpResponse::Found()

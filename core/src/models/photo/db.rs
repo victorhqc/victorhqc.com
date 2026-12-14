@@ -37,6 +37,13 @@ struct DBTagPhoto {
 }
 
 impl Photo {
+    pub async fn deleted_ids(conn: &mut SqliteConnection) -> Result<Vec<String>, Error> {
+        sqlx::query_scalar("SELECT id FROM photos WHERE deleted")
+            .fetch_all(conn)
+            .await
+            .context(SqlxSnafu)
+    }
+
     pub async fn find_by_id(conn: &mut SqliteConnection, id: &str) -> Result<Photo, Error> {
         find_by_id(conn, id).await
     }

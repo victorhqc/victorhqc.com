@@ -155,6 +155,25 @@ If retagging would remove the last homepage landscape, the whole edit fails.
 Repeat the command with `--allow-empty-homepage` to confirm. A failed write
 also leaves all fields and tag links unchanged.
 
+### Delete a local photo
+
+Set `DATABASE_URL` to the local SQLite catalog and check the photo ID before
+confirming. `delete` never prompts. It requires `--confirm` and, if the photo
+is the landing collection's last landscape, `--allow-empty-homepage` as well.
+
+```sh
+cargo run -p cli-victorhqc-com -- delete --id PHOTO_ID --confirm
+```
+
+This hides the photo from the active catalog but retains its ID, metadata,
+tag links, variant measurements and S3 files. The command needs no storage
+credentials and does not deploy. To remove a photo from a collection without
+disabling its direct image URL, edit its tags instead.
+
+After the usual deployment, old photo pages redirect permanently (301) to
+`/photography`. Image requests that reach the API return 404, even with an
+old ETag. Deletion cannot recall copies already downloaded or cached by visitors.
+
 ### Upload and inspect local photos
 
 Apply the catalog migrations before using these commands. For uploads, configure
