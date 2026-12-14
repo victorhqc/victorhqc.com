@@ -24,7 +24,7 @@ pub(crate) struct TagInput {
 }
 
 impl TagInput {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(selected: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx));
         let suggestions = Suggestions {
             input: cx.weak_entity(),
@@ -44,7 +44,7 @@ impl TagInput {
         Self {
             query,
             suggestions,
-            selected: Vec::new(),
+            selected,
         }
     }
 

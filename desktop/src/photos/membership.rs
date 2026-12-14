@@ -9,7 +9,7 @@ use gpui_kit::{
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Membership {
-    tags: Vec<String>,
+    pub(super) tags: Vec<String>,
     pub(super) collections: Vec<CollectionInfo>,
 }
 

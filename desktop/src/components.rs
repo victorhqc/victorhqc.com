@@ -17,6 +17,31 @@ pub(crate) fn fuzzy_match(value: &str, query: &str) -> bool {
         .all(|needle| chars.any(|ch| ch == needle))
 }
 
+pub(crate) fn confirm_discard<V: 'static>(
+    locale: &str,
+    message: &str,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    discard: impl FnOnce(&mut V, &mut Window, &mut Context<V>) + 'static,
+) {
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        message,
+        None,
+        &[
+            PromptButton::cancel(t!("stay", locale = locale).into_owned()),
+            PromptButton::ok(t!("discard", locale = locale).into_owned()),
+        ],
+        cx,
+    );
+    cx.spawn_in(window, async move |view, cx| {
+        if matches!(answer.await, Ok(1)) {
+            let _ = view.update_in(cx, discard);
+        }
+    })
+    .detach();
+}
+
 pub(crate) fn confirm_empty_homepage<V: 'static>(
     locale: &str,
     window: &mut Window,

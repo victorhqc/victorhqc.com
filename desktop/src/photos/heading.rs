@@ -1,9 +1,11 @@
+use crate::components::DesktopIcon;
 use core_victorhqc_com::models::photo::Photo;
 use gpui_kit::{
     ClipboardItem, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled,
     base::StyledExt,
     component::{
+        Sizable,
         button::{Button, ButtonVariants},
         h_flex,
         label::Label,
@@ -34,6 +36,8 @@ pub(super) fn photo_heading(photo: &Photo, copy_label: SharedString) -> impl Int
                 .child(
                     Button::new("copy-photo-id")
                         .ghost()
+                        .small()
+                        .icon(DesktopIcon::Copy)
                         .h_auto()
                         .px_1()
                         .accessibility_label(copy_label)
