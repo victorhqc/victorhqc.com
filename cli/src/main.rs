@@ -7,7 +7,11 @@ mod utils;
 
 use clap::{Parser, Subcommand};
 use core_victorhqc_com::{
-    aws::S3, db::get_pool, models::collection, photo::edit::edit_photo, sqlx::SqlitePool,
+    aws::S3,
+    db::get_pool,
+    models::collection,
+    photo::{delete::delete_photo, edit::edit_photo},
+    sqlx::SqlitePool,
 };
 use std::{error::Error, path::Path, process::ExitCode};
 
@@ -52,6 +56,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let mut conn = pool.acquire().await?;
             commands::inspect::run(&mut conn, &id).await?;
         }
+        Commands::Delete {
+            id,
+            confirm,
+            allow_empty_homepage,
+        } => {
+            if !confirm {
+                return Err(format!("Confirm deletion of photo '{id}' with --confirm.").into());
+            }
+
+            let pool = local_catalog_pool().await?;
+            let mut conn = pool.acquire().await?;
+
+            delete_photo(&mut conn, &id, allow_empty_homepage).await?;
+        }
         Commands::Edit {
             id,
             title,
@@ -61,6 +79,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         } => {
             let pool = local_catalog_pool().await?;
             let mut conn = pool.acquire().await?;
+
             edit_photo(
                 &mut conn,
                 &id,
@@ -129,6 +148,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
 async fn local_catalog_pool() -> Result<SqlitePool, Box<dyn Error>> {
     let db_url = std::env::var("DATABASE_URL").map_err(|error| format!("DATABASE_URL: {error}"))?;
+
     Ok(get_pool(&db_url).await?)
 }
 
@@ -136,6 +156,7 @@ async fn upload_resources() -> Result<(SqlitePool, S3), Box<dyn Error>> {
     let bucket_name =
         std::env::var("AWS_BUCKET_NAME").map_err(|error| format!("AWS_BUCKET_NAME: {error}"))?;
     let pool = local_catalog_pool().await?;
+
     Ok((pool, S3::new(&bucket_name).await))
 }
 
@@ -156,6 +177,17 @@ enum Commands {
     Inspect {
         #[arg(short, long)]
         id: String,
+    },
+    /// Soft-delete a local photo. After publication its pages redirect to /photography.
+    Delete {
+        #[arg(short, long)]
+        id: String,
+        /// Confirm deletion. Stored image files are retained.
+        #[arg(long)]
+        confirm: bool,
+        /// Confirm removing the last homepage landscape.
+        #[arg(long)]
+        allow_empty_homepage: bool,
     },
     /// Edit photo metadata in the local catalog without uploading.
     #[command(group(clap::ArgGroup::new("fields")

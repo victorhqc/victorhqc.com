@@ -86,17 +86,9 @@ impl Catalog {
     }
 }
 
-#[tokio::test]
-async fn edit_without_uploading() {
-    let catalog = Catalog::new().await;
-    catalog.seed_photo().await;
-    let mut conn = catalog.pool.acquire().await.unwrap();
+async fn seed_recorded_metadata(conn: &mut sqlx::SqliteConnection) {
     sqlx::raw_sql(
-        "INSERT INTO tags (id, name, created_at, updated_at) VALUES
-             ('a', 'street', 0, 0), ('b', 'film', 0, 0);
-         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES
-             ('first', 'a', 'photo-1'), ('second', 'b', 'photo-1');
-         UPDATE photos SET blurhash = 'hash';
+        "UPDATE photos SET blurhash = 'hash' WHERE id = 'photo-1';
          INSERT INTO exif_metas (id, photo_id, rating, iso, aperture, shutter_speed, focal_length,
              exposure_compensation, camera_maker, lens_maker, crop_factor, camera_name,
              date_taken, city, lens_name)
@@ -105,6 +97,23 @@ async fn edit_without_uploading() {
          CREATE TEMP TABLE exif_before AS SELECT * FROM exif_metas;
          INSERT INTO photo_variant_measurements (photo_id, size, format, width, height, byte_count)
          VALUES ('photo-1', 'Sm', 'Jpeg', 12, 8, 500);",
+    )
+    .execute(conn)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn edit_without_uploading() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    seed_recorded_metadata(&mut conn).await;
+    sqlx::raw_sql(
+        "INSERT INTO tags (id, name, created_at, updated_at) VALUES
+             ('a', 'street', 0, 0), ('b', 'film', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES
+             ('first', 'a', 'photo-1'), ('second', 'b', 'photo-1');",
     )
     .execute(&mut *conn)
     .await
@@ -142,26 +151,27 @@ async fn edit_without_uploading() {
         }
     }
     assert_eq!(memberships, ["film", "berlin"]);
+    assert_recorded_metadata_preserved(&mut conn).await;
+}
+
+async fn assert_recorded_metadata_preserved(conn: &mut sqlx::SqliteConnection) {
     let exif_changed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT * FROM exif_before EXCEPT SELECT * FROM exif_metas)",
     )
     .fetch_one(&mut *conn)
     .await
     .unwrap();
-    assert!(
-        !exif_changed,
-        "metadata edit changed or removed recorded EXIF"
-    );
+    assert!(!exif_changed, "recorded EXIF changed or was removed");
 
     let retained: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM photo_variant_measurements
          WHERE photo_id = 'photo-1' AND size = 'Sm'
          AND format = 'Jpeg' AND width = 12 AND height = 8 AND byte_count = 500)",
     )
-    .fetch_one(&mut *conn)
+    .fetch_one(conn)
     .await
     .unwrap();
-    assert!(retained);
+    assert!(retained, "variant measurements changed or were removed");
 }
 
 #[tokio::test]
@@ -253,6 +263,132 @@ async fn reject_unsafe_or_failed_edits_atomically() {
     assert_eq!(photo.title, "New");
     assert_eq!(photo.description.as_deref(), Some("Draft"));
     assert_eq!(catalog.tags("photo-1").await, ["film", "street"]);
+}
+
+#[tokio::test]
+async fn require_an_explicit_destructive_action() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    seed_recorded_metadata(&mut conn).await;
+    sqlx::raw_sql(
+        "UPDATE collections SET source_tag = 'cover' WHERE is_landing;
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('a', 'cover', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('link', 'a', 'photo-1');
+         UPDATE photos SET description = 'At dusk' WHERE id = 'photo-1';",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let s3 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let delete = async |flags: &[&str]| {
+        let mut command = catalog.command(&["delete", "--id", "photo-1"]);
+        configure_test_storage(&mut command, &s3);
+        timeout(Duration::from_secs(10), command.args(flags).output())
+            .await
+            .expect("delete did not exit")
+            .unwrap()
+    };
+    let mut state = async || {
+        assert_recorded_metadata_preserved(&mut conn).await;
+        sqlx::query_as::<_, (bool, i64)>(
+            "SELECT photos.deleted, photos.updated_at FROM photos
+             JOIN photo_tags ON photo_tags.photo_id = photos.id
+             WHERE photos.id = 'photo-1' AND title = 'An older photo' AND filename = 'old.jpg'
+             AND description = 'At dusk' AND blurhash = 'hash' AND orientation = 'landscape'
+             AND tag_id = 'a'",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("deletion changed photo metadata or tag links")
+    };
+    let unconfirmed = delete(&["--allow-empty-homepage"]).await;
+    assert!(!unconfirmed.status.success());
+    assert!(unconfirmed.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&unconfirmed.stderr),
+        "Error: Confirm deletion of photo 'photo-1' with --confirm.\n",
+        "expected only the error and flag guidance, not an interactive prompt"
+    );
+    assert_eq!(state().await, (false, 0));
+
+    let denied = delete(&["--confirm"]).await;
+    support::assert_homepage_refusal(&denied);
+    assert!(denied.stdout.is_empty());
+    assert_eq!(state().await, (false, 0));
+
+    let confirmed = delete(&["--confirm", "--allow-empty-homepage"]).await;
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    assert!(state().await.0);
+    assert_eq!(
+        s3.into_std().unwrap().accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock,
+        "deletion contacted S3",
+    );
+}
+
+#[tokio::test]
+async fn require_an_explicit_destructive_action_failed_write_keeps_the_active_catalog() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    sqlx::query(
+        "CREATE TRIGGER fail_delete AFTER UPDATE OF deleted ON photos
+         BEGIN SELECT RAISE(FAIL, 'fixture rejected deletion'); END",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+    let result = catalog
+        .command(&["delete", "--id", "photo-1", "--confirm"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fixture rejected deletion"));
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    let photo = Photo::find_by_id(&mut conn, "photo-1").await.unwrap();
+    assert_eq!(photo.title, "An older photo");
+}
+
+#[tokio::test]
+async fn remove_deleted_photos_from_active_results_in_the_local_catalog() {
+    let catalog = Catalog::new().await;
+    catalog.seed_photo().await;
+    sqlx::raw_sql(
+        "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('other', 'Another photo', 'other.jpg', 'JPEG', 1, 1);
+         INSERT INTO tags (id, name, created_at, updated_at)
+         VALUES ('a', 'street', 0, 0), ('b', 'film', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id)
+         SELECT tags.id || photos.id, tags.id, photos.id FROM photos CROSS JOIN tags;",
+    )
+    .execute(&catalog.pool)
+    .await
+    .unwrap();
+    let deleted = catalog
+        .command(&["delete", "--id", "photo-1", "--confirm"])
+        .output()
+        .await
+        .unwrap();
+    assert!(deleted.status.success(), "{deleted:?}");
+    let inspect = catalog
+        .command(&["inspect", "--id", "photo-1"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!inspect.status.success());
+    assert!(inspect.stdout.is_empty());
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    let photos = Photo::find_all(&mut conn, None).await.unwrap();
+    assert_eq!(photos.len(), 1);
+    assert_eq!(photos[0].id, "other");
+    let collections = Collection::list(&mut conn).await.unwrap();
+    for slug in ["street", "film"] {
+        let collection = collections.iter().find(|c| c.slug == slug).unwrap();
+        let members = collection.members(&mut conn, None).await.unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].id, "other");
+    }
 }
 
 fn configure_test_storage(command: &mut Command, s3: &TcpListener) {

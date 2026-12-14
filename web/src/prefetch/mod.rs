@@ -9,6 +9,7 @@ pub type Photo = get_collections::GetCollectionsCollectionsPhotos;
 pub enum PhotoFallback<'a> {
     Collection(&'a str),
     Uncategorized,
+    Deleted,
     Unknown,
 }
 
@@ -17,6 +18,7 @@ pub struct PrefetchedCollections {
     collections: Vec<Collection>,
     landing_index: usize,
     active_ids: HashSet<String>,
+    deleted_ids: HashSet<String>,
 }
 
 impl PrefetchedCollections {
@@ -30,6 +32,7 @@ impl PrefetchedCollections {
         Ok(Self {
             collections,
             landing_index,
+            deleted_ids: data.deleted_photo_ids.into_iter().collect(),
             active_ids: data
                 .active_photos
                 .into_iter()
@@ -53,6 +56,9 @@ impl PrefetchedCollections {
     }
 
     pub fn fallback_for(&self, id: &str) -> PhotoFallback<'_> {
+        if self.deleted_ids.contains(id) {
+            return PhotoFallback::Deleted;
+        }
         if !self.active_ids.contains(id) {
             return PhotoFallback::Unknown;
         }
@@ -101,6 +107,7 @@ mod tests {
     fn lose_and_regain_membership_distinguishes_uncategorized_from_unknown() {
         let prefetched = PrefetchedCollections::new(get_collections::ResponseData {
             collections: vec![collection("featured", true)],
+            deleted_photo_ids: vec![],
             active_photos: vec![get_collections::GetCollectionsActivePhotos {
                 id: "active".into(),
             }],
@@ -118,6 +125,7 @@ mod tests {
     fn existing_public_navigation_survives_migration_landing_is_designated_not_positional() {
         let prefetched = PrefetchedCollections::new(get_collections::ResponseData {
             collections: vec![collection("first", false), collection("featured", true)],
+            deleted_photo_ids: vec![],
             active_photos: vec![],
         })
         .unwrap();

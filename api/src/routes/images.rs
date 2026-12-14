@@ -42,6 +42,9 @@ pub async fn get_image(
 
     debug!("id: {}", id);
 
+    let photo = Photo::find_by_id(&mut conn, id).await.context(PhotoSnafu)?;
+    drop(conn);
+
     if let Some(etag) = if_none_match.0
         && cache.md5_exists(&etag).await
     {
@@ -51,8 +54,6 @@ pub async fn get_image(
     };
 
     debug!("Cache Miss");
-
-    let photo = Photo::find_by_id(&mut conn, id).await.context(PhotoSnafu)?;
 
     let (etag, data) = cache
         .get(photo, &img_kind, &img_size)
@@ -155,6 +156,12 @@ impl<'r> Responder<'r, 'static> for Error {
             Error::Size { .. } => Status::InternalServerError,
             Error::Kind { .. } => Status::BadRequest,
             Error::Connection { .. } => Status::InternalServerError,
+            Error::Photo {
+                source:
+                    PhotoDbError::Sqlx {
+                        source: SqlxError::RowNotFound,
+                    },
+            } => Status::NotFound,
             Error::Photo { .. } => Status::InternalServerError,
             Error::Cache { source } => match source {
                 CacheError::GetAWSObject { .. } => Status::NotFound,

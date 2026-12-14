@@ -1,4 +1,5 @@
 query GetCollections {
+  deletedPhotoIds
   activePhotos: photos(input: {}) {
     id
   }
