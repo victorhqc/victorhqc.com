@@ -2,7 +2,9 @@ use gpui_kit::component::Icon;
 
 pub(crate) enum DesktopIcon {
     ArrowLeft,
+    Copy,
     House,
+    ImageUp,
     PanelLeftClose,
     PanelLeftOpen,
     Pencil,
@@ -11,6 +13,7 @@ pub(crate) enum DesktopIcon {
     RotateCw,
     Rows,
     LayoutGrid,
+    Save,
     Search,
 }
 
@@ -18,7 +21,9 @@ impl DesktopIcon {
     fn svg(&self) -> &'static [u8] {
         match self {
             DesktopIcon::ArrowLeft => include_bytes!("../../assets/icons/arrow-left.svg"),
+            DesktopIcon::Copy => include_bytes!("../../assets/icons/copy.svg"),
             DesktopIcon::House => include_bytes!("../../assets/icons/house.svg"),
+            DesktopIcon::ImageUp => include_bytes!("../../assets/icons/image-up.svg"),
             DesktopIcon::PanelLeftClose => {
                 include_bytes!("../../assets/icons/panel-left-close.svg")
             }
@@ -29,6 +34,7 @@ impl DesktopIcon {
             DesktopIcon::RotateCw => include_bytes!("../../assets/icons/rotate-cw.svg"),
             DesktopIcon::Rows => include_bytes!("../../assets/icons/rows-3.svg"),
             DesktopIcon::LayoutGrid => include_bytes!("../../assets/icons/layout-grid.svg"),
+            DesktopIcon::Save => include_bytes!("../../assets/icons/save.svg"),
             DesktopIcon::Search => include_bytes!("../../assets/icons/search.svg"),
         }
     }
@@ -50,7 +56,9 @@ mod tests {
         let renderer = cx.update(|cx| cx.svg_renderer());
         let icons = [
             DesktopIcon::ArrowLeft,
+            DesktopIcon::Copy,
             DesktopIcon::House,
+            DesktopIcon::ImageUp,
             DesktopIcon::PanelLeftClose,
             DesktopIcon::PanelLeftOpen,
             DesktopIcon::Pencil,
@@ -59,6 +67,7 @@ mod tests {
             DesktopIcon::RotateCw,
             DesktopIcon::Rows,
             DesktopIcon::LayoutGrid,
+            DesktopIcon::Save,
             DesktopIcon::Search,
         ]
         .map(|icon| {

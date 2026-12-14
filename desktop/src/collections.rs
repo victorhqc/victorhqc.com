@@ -1,6 +1,6 @@
 use crate::{
     app::run_in_background,
-    components::{DesktopIcon, compact_tag, confirm_empty_homepage, fuzzy_match},
+    components::{DesktopIcon, compact_tag, confirm_discard, confirm_empty_homepage, fuzzy_match},
 };
 use core_victorhqc_com::{
     models::{
@@ -11,8 +11,8 @@ use core_victorhqc_com::{
 };
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, PromptButton, PromptLevel, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, WindowAppearance,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, WindowAppearance,
     base::StyledExt,
     component::{
         ActiveTheme, Disableable, IconName, Sizable, Theme, TitleBar,
@@ -40,6 +40,7 @@ gpui_kit::actions!(
     [
         CancelCollection,
         SaveCollection,
+        SavePhoto,
         ToggleSidebar,
         NewPhoto,
         FindPhotos,
@@ -55,6 +56,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", CancelCollection, Some(FORM_CONTEXT)),
         KeyBinding::new("cmd-s", SaveCollection, Some("EditCollection")),
+        KeyBinding::new("cmd-s", SavePhoto, Some("EditPhoto")),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-n", NewPhoto, Some(PHOTO_LIST_CONTEXT)),
         KeyBinding::new("cmd-f", FindPhotos, Some(PHOTO_LIST_CONTEXT)),
@@ -95,6 +97,7 @@ fn build_catalog(
         });
         let url = db_url.clone();
         let load = run_in_background(cx, async move { open_catalog(&url).await });
+
         cx.spawn_in(
             window,
             async move |view: gpui_kit::WeakEntity<CatalogView>, cx| {
@@ -115,6 +118,7 @@ fn build_catalog(
             },
         )
         .detach();
+
         CatalogView {
             db_url,
             locale,
@@ -137,11 +141,13 @@ async fn open_catalog(db_url: &str) -> gpui_kit::Result<(Vec<Collection>, Vec<St
     let mut conn = SqliteConnection::connect(db_url).await?;
     let collections = Collection::list(&mut conn).await?;
     let tags = Tag::list_active_names(&mut conn).await?;
+
     Ok((collections, tags))
 }
 
 async fn load_source_counts(db_url: &str) -> gpui_kit::Result<BTreeMap<String, i64>> {
     let mut conn = SqliteConnection::connect(db_url).await?;
+
     Ok(Tag::list_active_with_photo_counts(&mut conn)
         .await?
         .into_iter()
@@ -202,6 +208,7 @@ impl CollectionForm {
             }
             select
         });
+
         Self {
             target,
             title: cx.new(|cx| InputState::new(window, cx).default_value(title)),
@@ -214,6 +221,7 @@ impl CollectionForm {
         let FormTarget::Edit { original, .. } = &self.target else {
             return None;
         };
+
         let title = self.title.read(cx).value();
         let title = (title.as_ref() != original.title).then(|| title.to_string());
         let tag = self
@@ -222,9 +230,11 @@ impl CollectionForm {
             .selected_value()
             .filter(|name| **name != original.source_tag)
             .cloned();
+
         if title.is_none() && tag.is_none() {
             return None;
         }
+
         Some(CatalogEdit::Update {
             slug: original.slug.clone(),
             title,
@@ -364,31 +374,52 @@ impl CatalogView {
         if self.destination == destination || self.busy {
             return;
         }
-        if let Some(form) = self.editor() {
-            if form.changes(cx).is_some() {
-                let answer = window.prompt(
-                    PromptLevel::Warning,
-                    &self.text("discard_changes"),
-                    None,
-                    &[
-                        PromptButton::cancel(self.text("stay")),
-                        PromptButton::ok(self.text("discard")),
-                    ],
-                    cx,
-                );
-                cx.spawn_in(window, async move |view, cx| {
-                    if matches!(answer.await, Ok(1)) {
-                        let _ = view.update_in(cx, |view, window, cx| {
-                            view.cancel_form(cx);
-                            view.navigate(destination, window, cx);
-                        });
-                    }
-                })
-                .detach();
+
+        let warning = if let Some(form) = self.editor() {
+            form.changes(cx).is_some().then_some("discard_changes")
+        } else if let Some(photos) = &self.photos {
+            let photos = photos.read(cx);
+            if photos.saving() {
                 return;
             }
+            photos
+                .has_unsaved_changes(cx)
+                .then_some("discard_photo_changes")
+        } else {
+            None
+        };
+
+        if let Some(key) = warning {
+            return confirm_discard(
+                self.locale,
+                &self.text(key),
+                window,
+                cx,
+                move |view, window, cx| {
+                    view.switch_destination(destination, window, cx);
+                },
+            );
+        }
+
+        self.switch_destination(destination, window, cx);
+    }
+
+    fn switch_destination(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor().is_some() {
             self.cancel_form(cx);
         }
+
+        if self.destination == Destination::Photos
+            && let Some(photos) = &self.photos
+        {
+            photos.update(cx, |view, cx| view.cancel_edit(cx));
+        }
+
         if destination == Destination::Photos && self.photos.is_none() {
             let photos = cx.new(|cx| {
                 crate::photos::PhotosView::new(self.db_url.clone(), self.locale, window, cx)
@@ -397,6 +428,7 @@ impl CatalogView {
             self.photos = Some(photos);
         }
         self.destination = destination;
+
         cx.notify();
     }
 
@@ -408,9 +440,12 @@ impl CatalogView {
     fn open_editor(&mut self, original: Collection, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         self.error = None;
+
         cx.notify();
+
         let url = self.db_url.clone();
         let load = run_in_background(cx, async move { load_source_counts(&url).await });
+
         cx.spawn_in(window, async move |view, cx| {
             let result = load.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -432,6 +467,7 @@ impl CatalogView {
 
     fn open_form(&mut self, target: FormTarget, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tags) = &self.tags else { return };
+
         match &target {
             FormTarget::Edit { original, .. } => self
                 .scroll
@@ -439,10 +475,13 @@ impl CatalogView {
             FormTarget::Create(_) => self.scroll.scroll_to_bottom(),
         }
         let form = CollectionForm::new(tags.clone(), target, window, cx);
+
         cx.observe(&form.tag, |_, _, cx| cx.notify()).detach();
         form.title.update(cx, |title, cx| title.focus(window, cx));
+
         self.form = Some(form);
         self.error = None;
+
         cx.notify();
     }
 
@@ -458,6 +497,7 @@ impl CatalogView {
         let Some(form) = self.form.as_ref().filter(|_| !self.busy) else {
             return;
         };
+
         let FormTarget::Create(input) = &form.target else {
             return match form.changes(cx) {
                 Some(edit) => self.edit(edit, window, cx),
@@ -466,12 +506,15 @@ impl CatalogView {
         };
         let title = form.title.read(cx).value().trim().to_owned();
         let slug = input.read(cx).value().trim().to_owned();
+
         if title.is_empty() || slug.is_empty() {
             return self.show_error("required_fields", cx);
         }
+
         let Some(tag) = form.tag.read(cx).selected_value().cloned() else {
             return self.show_error("required_tag", cx);
         };
+
         self.edit(CatalogEdit::Append { title, slug, tag }, window, cx);
     }
 
@@ -498,6 +541,7 @@ impl CatalogView {
             let result = edit.save(&db_url, allow_empty_homepage).await;
             (edit, result)
         });
+
         cx.spawn_in(window, async move |view, cx| {
             let (edit, result) = save.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -585,6 +629,7 @@ impl CatalogView {
         };
         let no_matches = self.text("no_tag_matches");
         let selected = form.tag.read(cx).selected_value();
+
         let placeholder = match &form.target {
             FormTarget::Edit { original, .. } if selected.is_none() => t!(
                 "unavailable_source",
@@ -595,6 +640,7 @@ impl CatalogView {
             .into(),
             _ => self.text("choose_tag"),
         };
+
         v_flex()
             .gap_3()
             .key_context(FORM_CONTEXT)
@@ -694,6 +740,7 @@ impl CatalogView {
             title: collection.title.clone().into(),
             position,
         };
+
         h_flex()
             .id(format!("row-{}", collection.slug))
             .gap_3()
@@ -832,6 +879,7 @@ impl CatalogView {
             (DesktopIcon::PanelLeftClose, "close_sidebar")
         };
         let label = self.text(label);
+
         let toggle = Button::new("toggle-sidebar")
             .ghost()
             .small()
@@ -839,10 +887,12 @@ impl CatalogView {
             .accessibility_label(label.clone())
             .tooltip(label)
             .on_click(cx.listener(|view, _, _, cx| view.toggle_sidebar(cx)));
+
         let photos = self
             .photos
             .as_ref()
             .filter(|_| self.destination == Destination::Photos);
+
         let controls = h_flex()
             .pl(px(80.))
             .pr_1()
@@ -854,6 +904,7 @@ impl CatalogView {
             .border_color(cx.theme().sidebar_border)
             .child(toggle)
             .children(photos.and_then(|photos| crate::photos::PhotosView::back_button(photos, cx)));
+
         TitleBar::new()
             .pl_0()
             .child(
@@ -890,6 +941,7 @@ impl CatalogView {
             .as_ref()
             .filter(|_| self.destination == Destination::Photos)
             .and_then(|photos| photos.read(cx).detail_heading(cx));
+
         v_flex()
             .flex_1()
             .h_full()
@@ -953,6 +1005,20 @@ impl Render for CatalogView {
                     cx.listener(|view, _: &SaveCollection, window, cx| view.save_form(window, cx)),
                 )
             })
+            .when_some(
+                self.photos
+                    .as_ref()
+                    .filter(|photos| {
+                        self.destination == Destination::Photos && photos.read(cx).editing()
+                    })
+                    .cloned(),
+                |this, photos| {
+                    this.key_context("EditPhoto")
+                        .on_action(move |_: &SavePhoto, window, cx| {
+                            photos.update(cx, |view, cx| view.save_photo(window, cx))
+                        })
+                },
+            )
             .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| view.toggle_sidebar(cx)))
             .child(self.render_title_bar(cx))
             .child(

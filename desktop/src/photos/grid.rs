@@ -167,6 +167,18 @@ impl PhotoGrid {
         self.rows.reset(self.rows_before(self.sections.len()));
     }
 
+    pub(super) fn refresh(
+        &mut self,
+        layout: Layout,
+        photos: &[PhotoCard],
+        query: &str,
+        uncategorized: SharedString,
+    ) {
+        let top = self.rows.logical_scroll_top();
+        self.reset(layout, photos, query, uncategorized);
+        self.rows.scroll_to(top);
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.rows.item_count() == 0
     }

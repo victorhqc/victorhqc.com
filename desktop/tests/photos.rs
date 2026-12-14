@@ -1321,6 +1321,15 @@ async fn filter_without_changing_the_layout(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn return_to_results(cx: &mut TestAppContext) {
+    check_return_to_results(cx, false).await;
+}
+
+#[gpui_kit::test]
+async fn save_and_refresh_the_catalog_preserves_scroll_in_filtered_groups(cx: &mut TestAppContext) {
+    check_return_to_results(cx, true).await;
+}
+
+async fn check_return_to_results(cx: &mut TestAppContext, edit: bool) {
     let catalog = Catalog::new();
     catalog.seed_photo_grid();
     catalog.seed("UPDATE photos SET title = 'Other' WHERE id = '8'");
@@ -1348,6 +1357,16 @@ async fn return_to_results(cx: &mut TestAppContext) {
         })
         .unwrap();
     open_photo(handle, cx, "9").await;
+    if edit {
+        cx.update_window(handle, |_, window, cx| {
+            window.click("edit-photo", cx);
+            window.press("cmd-a", cx);
+            window.input("Photo nine", cx);
+            window.press("cmd-s", cx);
+        })
+        .unwrap();
+        wait_for_saved_photo(handle, cx).await;
+    }
     cx.update_window(handle, |_, window, cx| {
         assert!(window.try_find("photo-search").is_none());
         window.press("cmd-f", cx);
@@ -1356,6 +1375,12 @@ async fn return_to_results(cx: &mut TestAppContext) {
         assert_eq!(window.find("photo-search").value(), Some("pht"));
         assert_eq!(window.find("by-collection").checked(), Some(true));
         assert_eq!(window.find("photo-9").bounds().top(), top);
+        if edit {
+            assert_eq!(
+                window.within("photo-9").find("photo-card-title").value(),
+                Some("Photo nine")
+            );
+        }
         assert!(window.try_find("photo-8").is_none());
         assert!(window.find("photo-7").visible());
     })
@@ -1866,6 +1891,551 @@ async fn recognize_an_uncategorized_photo_when_a_source_tag_returns(cx: &mut Tes
         assert_photo_tags(window, "tagged", &["film", "travel"]);
     })
     .unwrap();
+}
+
+#[test]
+fn enter_the_editor_from_detail_only_renders_photo_action_icons() {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let [pencil, image_up, save, copy] = recorder.reference_icons(
+        &mut cx,
+        [
+            ("pencil.svg", include_bytes!("../assets/icons/pencil.svg")),
+            (
+                "image-up.svg",
+                include_bytes!("../assets/icons/image-up.svg"),
+            ),
+            ("save.svg", include_bytes!("../assets/icons/save.svg")),
+            ("copy.svg", include_bytes!("../assets/icons/copy.svg")),
+        ],
+    );
+    let handle = open_recorded_photos(&catalog.db_url, &mut cx);
+    click(handle, &mut cx, "photo-photo-1");
+    wait_for_recorded(&mut cx, handle, "photo detail", |window| {
+        window.try_find("edit-photo").is_some()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let check = |window: &Window, id: &'static str, expected| {
+            assert_eq!(
+                recorder.painted_svg_path(window, window.find(id).bounds()),
+                recorder.svg_path(expected),
+                "{id}"
+            );
+        };
+        check(window, "edit-photo", pencil);
+        check(window, "replace-photo", image_up);
+        check(window, "copy-photo-id", copy);
+        window.click("edit-photo", cx);
+        check(window, "save-photo", save);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn enter_the_editor_from_detail_only(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    catalog.seed("UPDATE photos SET description = 'At dusk' WHERE id = 'tagged'");
+    let handle = open_photos_in(&catalog.db_url, "es-MX", cx).await;
+    cx.update_window(handle, |_, window, _| {
+        assert!(window.try_find("edit-photo").is_none());
+    })
+    .unwrap();
+    open_photo(handle, cx, "tagged").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(
+            texts(window)
+                .iter()
+                .filter(|t| t.text() == "At dusk")
+                .count(),
+            1
+        );
+        assert_eq!(window.find("edit-photo").label(), Some("Editar"));
+        assert!(window.find("replace-photo").visible());
+        window.click("edit-photo", cx);
+        assert_eq!(
+            window.find("photo-edit-title").value(),
+            Some("Tagged photo")
+        );
+        assert_eq!(
+            window
+                .within("photo-edit-description")
+                .find("input-state")
+                .value(),
+            Some("At dusk")
+        );
+        assert_eq!(
+            window
+                .within("photo-edit-description")
+                .find("input-state")
+                .label(),
+            Some("Descripción (opcional)")
+        );
+        assert_draft_tags(window, &["film", "travel"]);
+        assert!(window.find("remove-tag-film").visible());
+        assert!(window.try_find("replace-photo").is_none());
+        assert!(window.try_find("photo-description").is_none());
+        assert!(window.try_find("photo-upload-recipe").is_none());
+        assert_eq!(window.find("photo-id").value(), Some("tagged"));
+        assert_eq!(window.find("photo-filename").value(), Some("tagged.jpg"));
+        assert_eq!(window.find_all("input-state").len(), 3);
+        assert!(!window.within("detail-preview").elements().is_empty());
+        assert_eq!(window.find("save-photo").label(), Some("Guardar"));
+        assert_eq!(window.find("cancel-photo-edit").label(), Some("Cancelar"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn enter_the_editor_from_detail_only_preserves_multiline_descriptions(
+    cx: &mut TestAppContext,
+) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    catalog.seed("UPDATE photos SET description = 'Harbor\nAt dusk'");
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "photo-1").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        assert_eq!(
+            window
+                .within("photo-edit-description")
+                .find("input-state")
+                .value(),
+            Some("Harbor\nAt dusk")
+        );
+        window.click("back-to-photos", cx);
+    })
+    .unwrap();
+    assert!(!cx.has_pending_prompt());
+}
+
+#[gpui_kit::test]
+async fn preview_membership_before_saving(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "tagged").await;
+    let mut version = catalog.observe_data_version();
+    let before = version();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        assert_eq!(window.find_all("photo-collection").len(), 2);
+        window.click("remove-tag-film", cx);
+        assert_eq!(window.find_all("photo-collection").len(), 1);
+        assert_eq!(window.find("photo-collection").value(), Some("Street"));
+        window.click("remove-tag-travel", cx);
+        assert!(window.try_find("photo-collection").is_none());
+        assert_eq!(
+            window.find("collection-warning").value(),
+            Some("Not in any collection")
+        );
+        window.input("Mexico", cx);
+        window.press("enter", cx);
+        assert_eq!(window.find("photo-collection").value(), Some("Mexico"));
+        assert!(window.try_find("collection-warning").is_none());
+    })
+    .unwrap();
+    assert_eq!(version(), before);
+}
+
+#[gpui_kit::test]
+async fn save_and_refresh_the_catalog(cx: &mut TestAppContext) {
+    let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        let catalog = catalog_with_photo_sections();
+        catalog.seed("UPDATE photos SET description = 'At dusk' WHERE id = 'tagged'");
+        catalog.run_isolated("save_and_refresh_the_catalog", "offline", None);
+        let stored: (String, Option<String>, i64) =
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let mut conn = SqliteConnection::connect(&catalog.db_url).await.unwrap();
+                sqlx::query_as(
+                    "SELECT title, description,
+                            (SELECT COUNT(*) FROM photo_tags WHERE photo_id = photos.id)
+                     FROM photos WHERE id = 'tagged'",
+                )
+                .fetch_one(&mut conn)
+                .await
+                .unwrap()
+            });
+        assert_eq!(stored, ("Harbor".into(), None, 0));
+        return;
+    };
+    let handle = open_photos(&db_url, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("by-collection", cx);
+        window.press("cmd-f", cx);
+        window.input("dusk", cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .within("group-street-row-0")
+            .click("photo-tagged", cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "edit-photo").await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("edit-photo").label(), Some("Edit"));
+        window.click("edit-photo", cx);
+        assert!(
+            window
+                .within("detail-preview")
+                .find("thumbnail-unavailable")
+                .visible()
+        );
+        assert_eq!(window.find("save-photo").label(), Some("Save"));
+        assert_eq!(window.find("cancel-photo-edit").label(), Some("Cancel"));
+        assert_eq!(
+            window
+                .within("photo-edit-description")
+                .find("input-state")
+                .label(),
+            Some("Description (optional)")
+        );
+        window.press("cmd-a", cx);
+        window.input("Harbor", cx);
+        window.click("remove-tag-film", cx);
+        window.click("remove-tag-travel", cx);
+        window.click("save-photo", cx);
+    })
+    .unwrap();
+    wait_for_saved_photo(handle, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("photo-title").value(), Some("Harbor"));
+        assert_eq!(window.find("photo-description").value(), Some("At dusk"));
+        assert!(window.find("collection-warning").visible());
+        window.click("back-to-photos", cx);
+        assert_eq!(window.find("photo-search").value(), Some("dusk"));
+        assert_eq!(window.find("by-collection").checked(), Some(true));
+        assert_eq!(window.find_all("section-title").len(), 1);
+        assert_eq!(window.find("section-title").value(), Some("Uncategorized"));
+        assert_eq!(window.find("section-count").value(), Some("1"));
+        assert_eq!(window.find("photo-card-title").value(), Some("Harbor"));
+        assert_photo_tags(window, "tagged", &[]);
+        assert!(window.find("collection-warning").visible());
+    })
+    .unwrap();
+    assert!(public_collection_titles(&db_url, "tagged").is_empty());
+    open_photo(handle, cx, "tagged").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        window
+            .within("photo-edit-description")
+            .click("input-state", cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        window.press("cmd-s", cx);
+    })
+    .unwrap();
+    wait_for_saved_photo(handle, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find("photo-description").is_none());
+        window.click("back-to-photos", cx);
+        assert_eq!(window.find("photo-search").value(), Some("dusk"));
+        assert!(window.try_find("photo-tagged").is_none());
+        assert!(
+            texts(window)
+                .iter()
+                .any(|t| t.text() == "No matching photos.")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn save_and_refresh_the_catalog_updates_card_tags(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(handle, |_, window, _| {
+        assert_photo_tags(window, "tagged", &["film", "travel"]);
+    })
+    .unwrap();
+    open_photo(handle, cx, "tagged").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        window.click("remove-tag-film", cx);
+        window.input("night", cx);
+        window.press("enter", cx);
+        window.click("save-photo", cx);
+    })
+    .unwrap();
+    wait_for_saved_photo(handle, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("back-to-photos", cx);
+        assert_photo_tags(window, "tagged", &["night", "travel"]);
+    })
+    .unwrap();
+}
+
+async fn wait_for_saved_photo(handle: AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        assert!(window.try_find("photo-error").is_none());
+        window.try_find("edit-photo").is_some()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn preserve_work_on_cancellation_or_error_at_homepage_warning(cx: &mut TestAppContext) {
+    const TEST: &str = "preserve_work_on_cancellation_or_error_at_homepage_warning";
+    const REVISED_TITLE: &str = "Harbor at dusk";
+    let cases = [
+        (
+            "en",
+            "The homepage will have no landscape photos.",
+            "Cancel",
+            "Continue",
+        ),
+        (
+            "es-MX",
+            "La página de inicio se quedará sin fotos horizontales.",
+            "Cancelar",
+            "Continuar",
+        ),
+    ];
+    let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") else {
+        for (locale, ..) in cases {
+            let catalog = catalog_with_landing_landscape();
+            Catalog::record_sm(&catalog.db_url, "tagged_Sm");
+            let requests =
+                run_with_storage(&catalog, TEST, locale, |_| thumbnail_fixture("tagged_Sm"));
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].method, "GET");
+            assert_eq!(requests[0].key, "photo-1_Sm");
+            assert!(public_collection_titles(&catalog.db_url, "photo-1").is_empty());
+            assert_eq!(catalog.only_photo().1, REVISED_TITLE);
+        }
+        return;
+    };
+    let step = env::var("DESKTOP_TEST_PHOTO_STEP").unwrap();
+    let (locale, warning, cancel, confirm) = cases
+        .into_iter()
+        .find(|(locale, ..)| *locale == step)
+        .expect("expected a homepage warning locale");
+    let handle = open_photos_in(&db_url, locale, cx).await;
+    wait_for_photo_image(handle, cx, "photo-1", "thumbnail").await;
+    open_photo(handle, cx, "photo-1").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        window.press("cmd-a", cx);
+        window.input("Harbor", cx);
+        window.click("photo-upload-tags", cx);
+        window.press("backspace", cx);
+        assert_draft_tags(window, &[]);
+    })
+    .unwrap();
+    let prompts = cx.clone();
+    for answer in [cancel, confirm] {
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find("photo-edit-title").value(), Some("Harbor"));
+            assert!(window.find("collection-warning").visible());
+            if answer == confirm {
+                window.click("photo-edit-title", cx);
+                window.press("cmd-a", cx);
+                window.input(REVISED_TITLE, cx);
+                assert_eq!(window.find("photo-edit-title").value(), Some(REVISED_TITLE));
+            }
+            window.click("save-photo", cx);
+        })
+        .unwrap();
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            assert!(
+                window.try_find("photo-error").is_none(),
+                "expected homepage confirmation"
+            );
+            prompts.has_pending_prompt()
+        })
+        .await;
+        assert_eq!(cx.pending_prompt().expect("homepage warning").0, warning);
+        let photo = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(only_photo(&db_url));
+        assert_eq!(photo.1, "An older photo");
+        assert_eq!(public_collection_titles(&db_url, "photo-1"), ["Portfolio"]);
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+    }
+    wait_for_saved_photo(handle, cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("photo-title").value(), Some(REVISED_TITLE));
+        assert!(window.within("detail-preview").find("thumbnail").visible());
+        window.click("back-to-photos", cx);
+        assert!(window.within("photo-photo-1").find("thumbnail").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn preserve_work_on_cancellation_or_error_retry_then_cancel(cx: &mut TestAppContext) {
+    check_photo_retry(
+        cx,
+        "en",
+        "Enter a title.",
+        "Could not save the photo. Try again.",
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+async fn preserve_work_on_cancellation_or_error_retry_then_cancel_in_spanish(
+    cx: &mut TestAppContext,
+) {
+    check_photo_retry(
+        cx,
+        "es-MX",
+        "Escribe un título.",
+        "No se pudo guardar la foto. Inténtalo de nuevo.",
+    )
+    .await;
+}
+
+async fn check_photo_retry(
+    cx: &mut TestAppContext,
+    locale: &'static str,
+    invalid_title: &str,
+    failure: &str,
+) {
+    let catalog = catalog_with_photo_sections();
+    catalog.seed(
+        "CREATE TRIGGER reject_tags BEFORE INSERT ON photo_tags
+         BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    );
+    let handle = open_photos_in(&catalog.db_url, locale, cx).await;
+    open_photo(handle, cx, "tagged").await;
+    let mut version = catalog.observe_data_version();
+    let before = version();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        window.press("cmd-a", cx);
+        window.input("  ", cx);
+        window
+            .within("photo-edit-description")
+            .click("input-state", cx);
+        window.input("Al atardecer", cx);
+        window.click("remove-tag-film", cx);
+    })
+    .unwrap();
+    for (title, message) in [("  ", invalid_title), ("Puerto", failure)] {
+        click(handle, cx, "save-photo");
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            window.try_find("photo-error").is_some()
+        })
+        .await;
+        cx.update_window(handle, |_, window, cx| {
+            assert_eq!(window.find("photo-error").value(), Some(message));
+            assert_eq!(window.find("photo-edit-title").value(), Some(title));
+            assert_eq!(
+                window
+                    .within("photo-edit-description")
+                    .find("input-state")
+                    .value(),
+                Some("Al atardecer")
+            );
+            assert_draft_tags(window, &["travel"]);
+            window.click("photo-edit-title", cx);
+            window.press("cmd-a", cx);
+            window.input("Puerto", cx);
+        })
+        .unwrap();
+        assert_eq!(version(), before);
+    }
+    catalog.seed("DROP TRIGGER reject_tags");
+    click(handle, cx, "save-photo");
+    wait_for_saved_photo(handle, cx).await;
+    assert_eq!(
+        public_collection_titles(&catalog.db_url, "tagged"),
+        ["Street"]
+    );
+    let saved = version();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("edit-photo", cx);
+        window.input("!", cx);
+        window.click("remove-tag-travel", cx);
+        window.click("cancel-photo-edit", cx);
+        assert!(window.try_find("save-photo").is_none());
+        assert_eq!(window.find("photo-title").value(), Some("Puerto"));
+        assert_eq!(
+            window.find("photo-description").value(),
+            Some("Al atardecer")
+        );
+        assert_draft_tags(window, &["travel"]);
+    })
+    .unwrap();
+    assert_eq!(version(), saved);
+}
+
+#[gpui_kit::test]
+async fn preserve_work_on_cancellation_or_error_back_and_sidebar(cx: &mut TestAppContext) {
+    check_photo_discard(
+        cx,
+        "en",
+        "Discard unsaved photo changes?",
+        ["Stay", "Discard"],
+    )
+    .await;
+}
+
+#[gpui_kit::test]
+async fn preserve_work_on_cancellation_or_error_back_and_sidebar_in_spanish(
+    cx: &mut TestAppContext,
+) {
+    check_photo_discard(
+        cx,
+        "es-MX",
+        "¿Descartar los cambios sin guardar de la foto?",
+        ["Quedarme", "Descartar"],
+    )
+    .await;
+}
+
+async fn check_photo_discard(
+    cx: &mut TestAppContext,
+    locale: &'static str,
+    warning: &str,
+    answers: [&str; 2],
+) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos_in(&catalog.db_url, locale, cx).await;
+    let mut version = catalog.observe_data_version();
+    let before = version();
+    open_photo(handle, cx, "tagged").await;
+    for action in [destination_id("Collections"), "back-to-photos"] {
+        cx.update_window(handle, |_, window, cx| {
+            window.click("edit-photo", cx);
+            window.click("remove-tag-film", cx);
+            window.click("toggle-sidebar", cx);
+            window.click("toggle-sidebar", cx);
+        })
+        .unwrap();
+        assert!(!cx.has_pending_prompt());
+        for answer in answers {
+            cx.update_window(handle, |_, window, cx| {
+                assert_draft_tags(window, &["travel"]);
+                window.click(action, cx);
+            })
+            .unwrap();
+            assert_eq!(cx.pending_prompt().expect("discard warning").0, warning);
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+        }
+        cx.update_window(handle, |_, window, cx| {
+            if action == "back-to-photos" {
+                assert!(window.find("photo-tagged").visible());
+            } else {
+                assert!(window.find("add-collection").visible());
+                click_destination(window, "Photos", cx);
+                assert_draft_tags(window, &["film", "travel"]);
+            }
+            assert!(window.try_find("save-photo").is_none());
+        })
+        .unwrap();
+    }
+    open_photo(handle, cx, "tagged").await;
+    click(handle, cx, "edit-photo");
+    click(handle, cx, "back-to-photos");
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(version(), before);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 mod card;
+mod editor;
 mod grid;
 mod heading;
 mod layout;
@@ -7,7 +8,7 @@ mod variants;
 
 use crate::{
     app::run_in_background,
-    components::{DesktopIcon, TagInput, confirm_empty_homepage},
+    components::{DesktopIcon, TagInput, confirm_discard, confirm_empty_homepage},
     thumbnails::Thumbnails,
 };
 use card::PhotoCard;
@@ -23,6 +24,7 @@ use core_victorhqc_com::{
     },
     sqlx::{Connection, SqliteConnection},
 };
+use editor::PhotoEditor;
 use gpui_kit::{
     App, AppContext, Context, Entity, ExternalPaths, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled,
@@ -58,8 +60,10 @@ enum Page {
 
 struct PhotoDetail {
     photo: Photo,
+    collections: Vec<Collection>,
     membership: Membership,
     variants: Vec<CatalogVariant>,
+    editor: Option<PhotoEditor>,
 }
 
 impl PhotoDetail {
@@ -70,12 +74,16 @@ impl PhotoDetail {
             .into_iter()
             .map(|(_, tag)| tag.name)
             .collect();
-        let membership = Membership::new(tags, &Collection::list(conn).await?);
+        let collections = Collection::list(conn).await?;
+        let membership = Membership::new(tags, &collections);
         let variants = inspect_variants(conn, &photo).await?;
+
         Ok(Self {
             photo,
+            collections,
             membership,
             variants,
+            editor: None,
         })
     }
 
@@ -147,9 +155,11 @@ impl DraftTarget {
         match self {
             Self::New { title, tags } => {
                 let title = title.read(cx).value().trim().to_owned();
+
                 if title.is_empty() {
                     return Err("upload_title_required");
                 }
+
                 Ok(UploadTarget::New {
                     title,
                     tags: tags.read(cx).selected().to_vec(),
@@ -180,6 +190,7 @@ enum Stage {
 fn prepare_upload(path: PathBuf) -> gpui_kit::Result<PhotoUpload> {
     let exif = read_metadata(&path)?;
     let prepared = prepare_photo(&path)?;
+
     Ok(PhotoUpload {
         path,
         exif,
@@ -198,6 +209,7 @@ impl Transfer {
     async fn run(self, db_url: String) -> gpui_kit::Result<UploadOutcome> {
         let pool = get_pool(&db_url).await?;
         let storage = S3::new(&self.bucket).await;
+
         Ok(upload_photo(&pool, &storage, self.source, self.target, || {
             self.recipe_name
         })
@@ -255,7 +267,7 @@ impl PhotosView {
     pub(crate) fn back_button(photos: &Entity<Self>, cx: &App) -> Option<Button> {
         let view = photos.read(cx);
         let disabled = match &view.page {
-            Page::Detail(_) => false,
+            Page::Detail(_) => view.saving(),
             Page::Draft(draft) if matches!(draft.target, DraftTarget::New { .. }) => draft.busy(),
             _ => return None,
         };
@@ -269,7 +281,21 @@ impl PhotosView {
                 .accessibility_label(back.clone())
                 .tooltip(back)
                 .disabled(disabled)
-                .on_click(move |_, _, cx| photos.update(cx, |view, cx| view.back_to_list(cx))),
+                .on_click(move |_, window, cx| {
+                    photos.update(cx, |view, cx| {
+                        if view.has_unsaved_changes(cx) {
+                            confirm_discard(
+                                view.locale,
+                                &view.text("discard_photo_changes"),
+                                window,
+                                cx,
+                                |view, _, cx| view.back_to_list(cx),
+                            );
+                        } else {
+                            view.back_to_list(cx);
+                        }
+                    })
+                }),
         )
     }
 
@@ -345,18 +371,20 @@ impl PhotosView {
     }
 
     fn reset_grid(&mut self, cx: &App) {
-        let query = self
-            .search
-            .as_ref()
-            .map(|field| field.read(cx).value())
-            .unwrap_or_default();
-
+        let query = self.search_query(cx);
         self.grid.reset(
             self.layout,
             &self.photos,
             query.trim(),
             self.text("uncategorized"),
         );
+    }
+
+    fn search_query(&self, cx: &App) -> SharedString {
+        self.search
+            .as_ref()
+            .map(|field| field.read(cx).value())
+            .unwrap_or_default()
     }
 
     pub(crate) fn refresh_memberships(
@@ -369,6 +397,7 @@ impl PhotosView {
         }
 
         if let Page::Detail(Ok(detail)) = &mut self.page {
+            detail.collections = collections.to_vec();
             detail.membership.refresh(collections);
         }
 
@@ -398,7 +427,12 @@ impl PhotosView {
                             card.photo = detail.photo.clone();
                             card.membership = detail.membership.clone();
                             card.sm_digest = detail.sm_digest().map(<[u8]>::to_vec);
-                            view.reset_grid(cx);
+                            view.grid.refresh(
+                                view.layout,
+                                &view.photos,
+                                view.search_query(cx).trim(),
+                                view.text("uncategorized"),
+                            );
                         }
                         Ok(detail)
                     }
@@ -419,7 +453,7 @@ impl PhotosView {
     pub(crate) fn new_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = cx.new(|cx| InputState::new(window, cx));
         title.update(cx, |field, cx| field.focus(window, cx));
-        let tags = self.tag_input(window, cx);
+        let tags = Self::tag_input(self.db_url.clone(), Vec::new(), window, cx);
         self.start_draft(DraftTarget::New { title, tags }, window, cx);
     }
 
@@ -433,8 +467,13 @@ impl PhotosView {
         cx.notify();
     }
 
-    fn tag_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TagInput> {
-        let names = run_in_background(cx, active_tags(self.db_url.clone()));
+    fn tag_input(
+        db_url: String,
+        selected: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TagInput> {
+        let names = run_in_background(cx, active_tags(db_url));
 
         cx.new(|cx: &mut Context<TagInput>| {
             cx.spawn(async move |input, cx| match names.await {
@@ -444,7 +483,7 @@ impl PhotosView {
                 Err(error) => eprintln!("{error:#}"),
             })
             .detach();
-            TagInput::new(window, cx)
+            TagInput::new(selected, window, cx)
         })
     }
 
@@ -455,6 +494,7 @@ impl PhotosView {
             multiple: false,
             prompt: None,
         });
+
         self.prepare_source(
             async move {
                 match choice.await {
@@ -474,6 +514,7 @@ impl PhotosView {
         if !is_supported_source(path) {
             return self.show_draft_error("drop_one_jpeg", cx);
         }
+
         self.prepare_source(std::future::ready(Ok(Some(path.clone()))), window, cx);
     }
 
@@ -503,6 +544,7 @@ impl PhotosView {
 
             let _ = view.update_in(cx, |view, _, cx| {
                 let error_label = view.text("prepare_failed");
+
                 if let Page::Draft(draft) = &mut view.page {
                     draft.stage = match prepared {
                         Ok(Some(source)) => Stage::Ready(source),
@@ -537,6 +579,7 @@ impl PhotosView {
         };
 
         let upload = run_in_background(cx, transfer.run(self.db_url.clone()));
+
         cx.spawn_in(window, async move |view, cx| {
             let result = upload.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -544,6 +587,7 @@ impl PhotosView {
             });
         })
         .detach();
+
         cx.notify();
     }
 
@@ -590,6 +634,7 @@ impl PhotosView {
 
     fn show_draft_error(&mut self, key: &str, cx: &mut Context<Self>) {
         let error = self.text(key);
+
         if let Page::Draft(draft) = &mut self.page {
             draft.error = Some(error);
             cx.notify();
@@ -620,18 +665,24 @@ impl PhotosView {
             .iter()
             .enumerate()
             .find(|(_, card)| card.photo.id == detail.photo.id)?;
+
         if old.sm_digest.as_deref() != detail.sm_digest() {
             self.thumbnails
                 .invalidate(&old.photo, old.sm_digest.as_deref(), window, cx);
-        } else if old.membership == detail.membership {
+        } else if old.membership == detail.membership
+            && old.photo.title == detail.photo.title
+            && old.photo.description == detail.photo.description
+        {
             return None;
         }
+
         Some(index)
     }
 
     fn open_uploaded_photo(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Loading;
         let refresh = run_in_background(cx, load_uploaded_photo(self.db_url.clone(), id));
+
         cx.spawn_in(window, async move |view, cx| {
             let result = refresh.await;
             let _ = view.update_in(cx, |view, window, cx| {
@@ -650,6 +701,7 @@ impl PhotosView {
             });
         })
         .detach();
+
         cx.notify();
     }
 
@@ -672,6 +724,7 @@ impl PhotosView {
             })
             .child(self.render_draft_fields(draft, cx))
             .children(self.render_draft_source(&draft.stage, cx));
+
         v_flex()
             .w_full()
             .max_w(px(640.))
@@ -681,35 +734,44 @@ impl PhotosView {
             .child(self.render_draft_actions(draft, cx))
     }
 
+    fn field(
+        &self,
+        id: &'static str,
+        name: &str,
+        state: &Entity<InputState>,
+        disabled: bool,
+    ) -> impl IntoElement + use<> {
+        let label = self.text(name);
+
+        v_flex()
+            .gap_1()
+            .child(Label::new(label.clone()).text_sm())
+            .child(
+                Input::new(state)
+                    .id(id)
+                    .aria_label(label)
+                    .disabled(disabled),
+            )
+    }
+
     fn render_draft_fields(&self, draft: &Draft, cx: &App) -> impl IntoElement + use<> {
-        let field = |id: &'static str, name, state: &Entity<InputState>| {
-            let label = self.text(name);
-            v_flex()
-                .gap_1()
-                .child(Label::new(label.clone()).text_sm())
-                .child(
-                    Input::new(state)
-                        .id(id)
-                        .aria_label(label)
-                        .disabled(draft.busy()),
-                )
-        };
         v_flex()
             .w_full()
             .min_w_0()
             .gap_3()
             .map(|this| match &draft.target {
                 DraftTarget::New { title, tags } => this
-                    .child(field("photo-upload-title", "title", title))
+                    .child(self.field("photo-upload-title", "title", title, draft.busy()))
                     .child(TagInput::field(tags, self.locale, draft.busy(), cx)),
                 DraftTarget::Replace(photo) => {
                     this.child(heading::photo_heading(photo, self.text("copy_photo_id")))
                 }
             })
-            .child(field(
+            .child(self.field(
                 "photo-upload-recipe",
                 "upload_recipe_name",
                 &draft.recipe,
+                draft.busy(),
             ))
     }
 
@@ -816,6 +878,7 @@ impl PhotosView {
         let warning = self.text("not_in_collection");
         let thumbnails = self.thumbnails.clone();
         let view = cx.weak_entity();
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -836,6 +899,7 @@ impl PhotosView {
                 if self.grid.is_empty() {
                     return content.child(Label::new(self.text("no_photo_matches")));
                 }
+
                 content.child(
                     self.grid
                         .render(photos, self.locale, cx, move |card, window, cx| {
@@ -877,34 +941,58 @@ impl PhotosView {
             window,
             cx,
         );
-        page.child(
-            h_flex().child(
-                Button::new("replace-photo")
-                    .primary()
-                    .label(self.text("replace_photo"))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.start_draft(DraftTarget::Replace(replacement.clone()), window, cx);
-                    })),
-            ),
-        )
+        let preview_membership = detail.editor.as_ref().map(|editor| {
+            Membership::new(
+                editor.tags.read(cx).selected().to_vec(),
+                &detail.collections,
+            )
+        });
+        let membership = preview_membership.as_ref().unwrap_or(&detail.membership);
+
+        page.child(if let Some(editor) = &detail.editor {
+            self.edit_actions(editor, cx)
+        } else {
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("edit-photo")
+                        .secondary()
+                        .icon(DesktopIcon::Pencil)
+                        .label(self.text("edit"))
+                        .on_click(cx.listener(|view, _, window, cx| view.edit_photo(window, cx))),
+                )
+                .child(
+                    Button::new("replace-photo")
+                        .primary()
+                        .icon(DesktopIcon::ImageUp)
+                        .label(self.text("replace_photo"))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.start_draft(DraftTarget::Replace(replacement.clone()), window, cx);
+                        })),
+                )
+                .into_any_element()
+        })
         .child(
             preview
                 .frame
                 .id("detail-preview")
                 .relative()
-                .h(px(240.))
+                .h(px(if detail.editor.is_some() { 180. } else { 240. }))
                 .children(preview.reload),
         )
-        .children(detail.membership.tag_row(cx))
+        .map(|page| match &detail.editor {
+            Some(editor) => page.child(self.edit_fields(editor, cx)),
+            None => page
+                .when_some(detail.photo.description.clone(), |page, text| {
+                    page.child(Label::new(text).id("photo-description").whitespace_normal())
+                })
+                .children(detail.membership.tag_row(cx)),
+        })
         .map(|page| {
-            if detail.membership.uncategorized() {
+            if membership.uncategorized() {
                 page.child(membership::warning(self.text("not_in_collection"), cx))
             } else {
-                page.child(
-                    detail
-                        .membership
-                        .collection_row(self.text("collections"), cx),
-                )
+                page.child(membership.collection_row(self.text("collections"), cx))
             }
         })
         .child(self.render_measurements(detail, cx))

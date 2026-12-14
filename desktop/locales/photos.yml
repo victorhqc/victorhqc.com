@@ -59,6 +59,15 @@ back_to_photos:
 copy_photo_id:
   en: Copy photo ID
   es-MX: Copiar ID de la foto
+photo_description:
+  en: Description (optional)
+  es-MX: Descripción (opcional)
+photo_save_failed:
+  en: Could not save the photo. Try again.
+  es-MX: No se pudo guardar la foto. Inténtalo de nuevo.
+discard_photo_changes:
+  en: Discard unsaved photo changes?
+  es-MX: ¿Descartar los cambios sin guardar de la foto?
 not_in_collection:
   en: Not in any collection
   es-MX: No está en ninguna colección
