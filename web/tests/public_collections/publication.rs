@@ -1,8 +1,76 @@
-use super::{OLD_LINK, Site, UNCATEGORIZED, site::CATALOG_NAME};
+use super::{LEGACY_SLUGS, OLD_LINK, Site, UNCATEGORIZED, assert_redirect, site::CATALOG_NAME};
+use core_victorhqc_com::models::collection::Collection;
 use reqwest::StatusCode;
 use serde_yaml::Value;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{fs, path::Path};
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn resolve_links_beneath_a_retired_collection_after_catalog_publication() {
+    let mut site = Site::start(
+        "INSERT INTO photo_tags (id, tag_id, photo_id)
+         VALUES ('shared', 'film', 'street-middle'), ('landing', 'berlin', 'street-middle'),
+                ('other', 'street', 'film-earlier');",
+    )
+    .await;
+    assert_eq!(
+        site.get("/photography/street").await.status(),
+        StatusCode::OK
+    );
+    let source = tempfile::tempdir().unwrap();
+    let catalog = source.path().join(CATALOG_NAME);
+    fs::copy(site.catalog_path(), &catalog).unwrap();
+    let options = SqliteConnectOptions::new().filename(&catalog);
+    let mut conn = SqliteConnection::connect_with(&options).await.unwrap();
+    Collection::set_landing(&mut conn, "berlin", false)
+        .await
+        .unwrap();
+    Collection::retire(&mut conn, "street").await.unwrap();
+    conn.close().await.unwrap();
+
+    publish(
+        &mut site,
+        &catalog,
+        "UPDATE photos SET deleted = TRUE WHERE id = 'street-later'",
+    )
+    .await;
+    let mut expected = LEGACY_SLUGS.to_vec();
+    expected.retain(|slug| *slug != "street");
+    let landing = site.page("/photography").await;
+    assert_eq!(landing.attributes("li", "data-collection"), expected);
+    let retired = site.get("/photography/street").await;
+    assert_eq!(retired.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(retired.headers()["location"], "/photography");
+
+    assert_redirect(&site, "/photography/berlin/street-middle").await;
+    for (id, status, location) in [
+        (
+            "film-earlier",
+            StatusCode::FOUND,
+            "/photography/film/film-earlier",
+        ),
+        ("street-earlier", StatusCode::FOUND, "/photography"),
+        (
+            "street-later",
+            StatusCode::MOVED_PERMANENTLY,
+            "/photography",
+        ),
+    ] {
+        let response = site.get(&format!("/photography/street/{id}")).await;
+        assert_eq!(response.status(), status, "{id}");
+        assert_eq!(response.headers()["location"], location, "{id}");
+    }
+    let unknown = site.get("/photography/street/never-existed").await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert!(!unknown.headers().contains_key("location"));
+    assert_eq!(
+        site.get("/photography/unknown/street-middle")
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
 
 #[actix_web::test]
 #[ignore = "requires the API binary; see DEVELOPMENT.md"]

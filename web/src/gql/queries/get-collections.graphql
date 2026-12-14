@@ -1,4 +1,5 @@
 query GetCollections {
+  retiredCollectionSlugs
   deletedPhotoIds
   activePhotos: photos(input: {}) {
     id

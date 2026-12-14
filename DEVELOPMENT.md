@@ -134,6 +134,27 @@ rows. Assigning an empty collection or losing the last homepage landscape
 requires `--allow-empty-homepage`. The CLI fails without prompting if that
 flag is missing. Collection commands do not use S3 or publish changes.
 
+### Retire a collection
+
+```sh
+./target/debug/cli-victorhqc-com collection delete --slug travel-photos --confirm
+```
+
+The command never prompts. It fails without `--confirm` or if the collection
+is the landing collection. In that case, use `collection set-landing` to
+designate another collection first.
+
+Retirement removes the collection from navigation and **permanently reserves
+its slug** in both Desktop and the CLI. Photos, tags and stored images stay
+intact. Photos with no remaining collection are still active but uncategorized.
+
+After the usual deployment, the retired collection page redirects permanently
+(301) to `/photography`. Old photo links redirect temporarily (302) to the
+photo in the landing collection if it belongs there, otherwise to the first
+matching collection in navigation order, or to `/photography` if uncategorized.
+Deleted photos still redirect permanently to `/photography`; unknown IDs
+return 404.
+
 ### Edit local photos
 
 After applying the catalog migrations, set `DATABASE_URL` to the local SQLite

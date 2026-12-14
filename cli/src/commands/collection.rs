@@ -15,6 +15,14 @@ pub enum Command {
         #[arg(long, allow_negative_numbers = true)]
         position: i64,
     },
+    /// Retire a collection permanently without deleting photos or tags.
+    Delete {
+        #[arg(long)]
+        slug: String,
+        /// Confirm permanent reservation of the slug.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Edit a collection without changing its URL.
     Edit {
         #[arg(long)]
@@ -58,6 +66,14 @@ pub async fn run(
             source_tag,
             position,
         } => Collection::create(conn, &title, &slug, &source_tag, position).await?,
+        Command::Delete { slug, confirm } => {
+            if !confirm {
+                return Err(
+                    format!("Confirm deletion of collection '{slug}' with --confirm.").into(),
+                );
+            }
+            Collection::retire(conn, &slug).await?;
+        }
         Command::Edit {
             slug,
             title,

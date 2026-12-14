@@ -528,8 +528,55 @@ async fn create_a_collection_without_publishing_it(cx: &mut TestAppContext) {
     );
 }
 
-async fn create_collection_in_app(db_url: String, cx: &mut TestAppContext) {
-    let handle = open_catalog(db_url, "en", cx).await;
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn reserve_retired_slugs(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let mut expected = catalog.list();
+    catalog.seed(
+        "INSERT INTO collections (slug, title, source_tag, navigation_position)
+         VALUES ('travel-photos', 'Travel', 'travel', 2);",
+    );
+    catalog.cli(&[
+        "collection",
+        "delete",
+        "--slug",
+        "travel-photos",
+        "--confirm",
+    ]);
+    assert_eq!(catalog.list(), expected);
+
+    let handle = catalog.open("en", cx).await;
+    submit_travel_collection(handle, cx).await;
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("catalog-error").is_some() || window.try_find("create-collection").is_none()
+    })
+    .await;
+    assert_eq!(catalog.list(), expected);
+
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(
+            window.find("catalog-error").value(),
+            Some("This URL slug is already in use.")
+        );
+        window.click("slug", cx);
+        window.press("cmd-a", cx);
+        window.input("journeys", cx);
+        window.click("create-collection", cx);
+    })
+    .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("collection-journeys").is_some()
+    })
+    .await;
+    expected.as_array_mut().unwrap().push(json!({
+        "title": "Travel Photos", "slug": "journeys", "source_tag": "travel",
+        "navigation_position": 2, "is_landing": false
+    }));
+    assert_eq!(catalog.list(), expected);
+}
+
+async fn submit_travel_collection(handle: AnyWindowHandle, cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.click("add-collection", cx);
         for (id, text) in [("title", "Travel Photos"), ("slug", "travel-photos")] {
@@ -549,6 +596,11 @@ async fn create_collection_in_app(db_url: String, cx: &mut TestAppContext) {
         window.click("create-collection", cx);
     })
     .unwrap();
+}
+
+async fn create_collection_in_app(db_url: String, cx: &mut TestAppContext) {
+    let handle = open_catalog(db_url, "en", cx).await;
+    submit_travel_collection(handle, cx).await;
     cx.wait_for(handle, Duration::from_secs(10), |window, _| {
         window.try_find("collection-travel-photos").is_some()
     })

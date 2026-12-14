@@ -2,6 +2,7 @@ mod support;
 
 use core_victorhqc_com::{
     db::migrate,
+    models::collection::{Collection, Error as CollectionError},
     sqlx::{self, SqlitePool, sqlite::SqliteConnectOptions},
 };
 use serde_json::{Value, json};
@@ -85,11 +86,20 @@ impl Catalog {
         self.command(&["collection", "set-landing", "--slug", slug])
     }
 
+    fn delete(&self, slug: &str) -> Command {
+        self.command(&["collection", "delete", "--slug", slug])
+    }
+
     fn list(&self) -> Value {
         let output = self.command(&["collection", "list"]).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    async fn retired_slugs(&self) -> Vec<String> {
+        let mut conn = self.pool.acquire().await.unwrap();
+        Collection::retired_slugs(&mut conn).await.unwrap()
     }
 
     async fn tags(&self) -> Vec<(String, String, bool)> {
@@ -105,6 +115,143 @@ impl Catalog {
             .await
             .unwrap()
     }
+}
+
+#[tokio::test]
+async fn retire_a_non_landing_collection() {
+    let catalog = Catalog::new().await;
+    let mut conn = catalog.pool.acquire().await.unwrap();
+    support::seed_recorded_metadata(&mut conn).await;
+    sqlx::raw_sql(
+        "INSERT INTO collections (slug, title, source_tag, navigation_position)
+         VALUES ('trips', 'Trips', 'travel', 1), ('film', 'Film', 'film', 2),
+                ('street', 'Street', 'street', 3);
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('film', 'film', 0, 0);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at, orientation, description)
+         VALUES ('shared', 'Shared', 'shared.jpg', 'JPEG', 10, 20, 'portrait', 'In Berlin');
+         INSERT INTO photo_tags (id, tag_id, photo_id)
+         VALUES ('link-2', 'tag-travel', 'shared'), ('link-3', 'film', 'shared');
+         UPDATE photos SET description = 'At dusk' WHERE id = 'photo-1';
+         CREATE TEMP TABLE photos_before AS SELECT * FROM photos;",
+    )
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    let tags = catalog.tags().await;
+    let links = catalog.photo_tags().await;
+    let mut expected = catalog.list();
+    expected.as_array_mut().unwrap().remove(1);
+    expected[1]["navigation_position"] = json!(1);
+    expected[2]["navigation_position"] = json!(2);
+
+    let mut delete = catalog.delete("trips");
+    delete.arg("--confirm");
+    assert_no_s3_contact("delete", delete).await;
+    assert_eq!(catalog.list(), expected);
+    assert_eq!(catalog.tags().await, tags);
+    assert_eq!(catalog.photo_tags().await, links);
+    let photos_changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT * FROM photos_before EXCEPT SELECT * FROM photos)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        !photos_changed,
+        "retirement changed or removed photo metadata"
+    );
+    support::assert_recorded_metadata_preserved(&mut conn).await;
+    let photos: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM photos WHERE NOT deleted ORDER BY id")
+            .fetch_all(&catalog.pool)
+            .await
+            .unwrap();
+    assert_eq!(photos, ["photo-1", "shared"]);
+
+    let mut members = Vec::new();
+    for collection in Collection::list(&mut conn).await.unwrap() {
+        for photo in collection.members(&mut conn, None).await.unwrap() {
+            members.push((collection.slug.clone(), photo.id));
+        }
+    }
+    assert_eq!(members, [("film".into(), "shared".into())]);
+
+    Collection::reorder(&mut conn, "street", 0).await.unwrap();
+    assert_eq!(catalog.list()[0]["slug"], "street");
+    let created = catalog.create("Travel", "travel", "travel", "1");
+    assert!(created.status.success(), "{created:?}");
+    assert_eq!(catalog.list()[1]["slug"], "travel");
+}
+
+#[tokio::test]
+async fn reserve_retired_slugs() {
+    let catalog = Catalog::new().await;
+    let before = catalog.list();
+    let created = catalog.create("Travel", "trips", "travel", "0");
+    assert!(created.status.success(), "{created:?}");
+    let deleted = catalog.delete("trips").arg("--confirm").output().unwrap();
+    assert!(deleted.status.success(), "{deleted:?}");
+    catalog.pool.close().await;
+
+    let reused = catalog.create("Other", "trips", "travel", "0");
+    assert!(!reused.status.success(), "{reused:?}");
+    assert!(String::from_utf8_lossy(&reused.stderr).contains("already in use"));
+    assert_eq!(catalog.list(), before);
+
+    let pool = SqlitePool::connect(&catalog.db_url).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let error = Collection::append(&mut conn, "Other", "trips", "travel")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CollectionError::SlugInUse { .. }));
+    assert_eq!(catalog.list(), before);
+    Collection::append(&mut conn, "Other", "new-trips", "travel")
+        .await
+        .unwrap();
+    assert_eq!(catalog.list()[1]["slug"], "new-trips");
+}
+
+#[tokio::test]
+async fn protect_the_landing_collection_and_unconfirmed_changes() {
+    let catalog = Catalog::new().await;
+    let created = catalog.create("Travel", "trips", "travel", "1");
+    assert!(created.status.success(), "{created:?}");
+    let before = catalog.list();
+    let landing = before[0]["slug"].as_str().unwrap();
+
+    let unconfirmed = catalog.delete("trips").output().unwrap();
+    assert!(!unconfirmed.status.success());
+    assert!(unconfirmed.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&unconfirmed.stderr),
+        "Error: Confirm deletion of collection 'trips' with --confirm.\n"
+    );
+    assert_eq!(catalog.list(), before);
+    assert!(
+        catalog.retired_slugs().await.is_empty(),
+        "unconfirmed deletion reserved a slug"
+    );
+
+    let mut delete = catalog.delete(landing);
+    delete.arg("--confirm");
+    let refused = delete.output().unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("landing collection"));
+    assert_eq!(catalog.list(), before);
+    assert!(
+        catalog.retired_slugs().await.is_empty(),
+        "landing refusal reserved a slug"
+    );
+
+    let transferred = catalog.set_landing("trips").output().unwrap();
+    assert!(transferred.status.success(), "{transferred:?}");
+    let confirmed = delete.output().unwrap();
+    assert!(confirmed.status.success(), "{confirmed:?}");
+    let remaining = catalog.list();
+    assert_eq!(remaining.as_array().unwrap().len(), 1);
+    assert_eq!(remaining[0]["slug"], "trips");
+    assert_eq!(remaining[0]["is_landing"], true);
+    assert_eq!(catalog.retired_slugs().await, [landing]);
 }
 
 #[tokio::test]
@@ -129,9 +276,7 @@ async fn rename_without_changing_membership() {
     expected[1]["title"] = json!("Journeys");
     assert_eq!(catalog.list(), expected);
     let mut conn = catalog.pool.acquire().await.unwrap();
-    let rows = core_victorhqc_com::models::collection::Collection::list(&mut conn)
-        .await
-        .unwrap();
+    let rows = Collection::list(&mut conn).await.unwrap();
     let photos = rows[1].members(&mut conn, None).await.unwrap();
     assert_eq!(
         photos
