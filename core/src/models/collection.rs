@@ -6,7 +6,7 @@ use serde::Serialize;
 use snafu::prelude::*;
 use sqlx::{Connection, FromRow, SqliteConnection};
 
-#[derive(Clone, Debug, FromRow, Serialize)]
+#[derive(Clone, Debug, FromRow, PartialEq, Serialize)]
 pub struct Collection {
     pub slug: String,
     pub title: String,
@@ -117,16 +117,14 @@ impl Collection {
             }
         );
 
-        // SQLite checks position uniqueness after each row update.
-        for position in (navigation_position..count).rev() {
-            set_position(&mut tx, position, position + 1)
-                .await
-                .context(CreateSnafu)?;
-        }
+        move_vacancy(&mut tx, count, navigation_position)
+            .await
+            .context(CreateSnafu)?;
 
         let inserted = sqlx::query(
             "INSERT INTO collections (slug, title, source_tag, navigation_position)
-             VALUES (?, ?, ?, ?)
+             SELECT ?1, ?2, ?3, ?4
+             WHERE NOT EXISTS (SELECT 1 FROM retired_collections WHERE slug = ?1)
              ON CONFLICT(slug) DO NOTHING",
         )
         .bind(slug)
@@ -139,6 +137,41 @@ impl Collection {
         ensure!(inserted.rows_affected() != 0, SlugInUseSnafu { slug });
 
         tx.commit().await.context(CreateSnafu)
+    }
+
+    pub async fn retire(conn: &mut SqliteConnection, slug: &str) -> Result<(), Error> {
+        let mut tx = conn
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .context(RetireSnafu)?;
+        let (landing, current, count): (bool, i64, i64) = sqlx::query_as(
+            "SELECT is_landing, navigation_position, (SELECT COUNT(*) FROM collections)
+             FROM collections WHERE slug = ?",
+        )
+        .bind(slug)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(RetireSnafu)?
+        .context(SlugNotFoundSnafu { slug })?;
+        ensure!(!landing, RetireLandingSnafu);
+
+        sqlx::query("DELETE FROM collections WHERE slug = ? RETURNING slug")
+            .bind(slug)
+            .fetch_one(&mut *tx)
+            .await
+            .context(RetireSnafu)?;
+
+        move_vacancy(&mut tx, current, count - 1)
+            .await
+            .context(RetireSnafu)?;
+
+        sqlx::query("INSERT INTO retired_collections (slug) VALUES (?) RETURNING slug")
+            .bind(slug)
+            .fetch_one(&mut *tx)
+            .await
+            .context(RetireSnafu)?;
+
+        tx.commit().await.context(RetireSnafu)
     }
 
     pub async fn edit(
@@ -192,6 +225,7 @@ impl Collection {
         if let Some(before) = before {
             before.check_change(&mut tx, allow_empty_homepage).await?;
         }
+
         tx.commit().await.context(EditSnafu)
     }
 
@@ -214,6 +248,7 @@ impl Collection {
         .await
         .context(ReorderSnafu)?
         .context(SlugNotFoundSnafu { slug })?;
+
         ensure!(
             (0..count).contains(&position),
             InvalidReorderPositionSnafu {
@@ -223,23 +258,12 @@ impl Collection {
         );
 
         if current != position {
-            // Move the vacant slot toward the destination without violating SQLite's UNIQUE constraint.
             set_position(&mut tx, current, count)
                 .await
                 .context(ReorderSnafu)?;
-            if current < position {
-                for next in current + 1..=position {
-                    set_position(&mut tx, next, next - 1)
-                        .await
-                        .context(ReorderSnafu)?;
-                }
-            } else {
-                for next in (position..current).rev() {
-                    set_position(&mut tx, next, next + 1)
-                        .await
-                        .context(ReorderSnafu)?;
-                }
-            }
+            move_vacancy(&mut tx, current, position)
+                .await
+                .context(ReorderSnafu)?;
             set_position(&mut tx, count, position)
                 .await
                 .context(ReorderSnafu)?;
@@ -281,6 +305,13 @@ impl Collection {
         tx.commit().await.context(LandingSnafu)
     }
 
+    pub async fn retired_slugs(conn: &mut SqliteConnection) -> Result<Vec<String>, Error> {
+        sqlx::query_scalar("SELECT slug FROM retired_collections")
+            .fetch_all(conn)
+            .await
+            .context(ListSnafu)
+    }
+
     pub async fn list(conn: &mut SqliteConnection) -> Result<Vec<Self>, Error> {
         sqlx::query_as(
             "SELECT slug, title, navigation_position, source_tag, is_landing
@@ -320,12 +351,30 @@ async fn active_source(conn: &mut SqliteConnection, name: &str) -> Result<Tag, E
         })
 }
 
+// SQLite checks position uniqueness after each row update.
+async fn move_vacancy(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<(), sqlx::Error> {
+    if from < to {
+        for next in from + 1..=to {
+            set_position(conn, next, next - 1).await?;
+        }
+    } else {
+        for next in (to..from).rev() {
+            set_position(conn, next, next + 1).await?;
+        }
+    }
+
+    Ok(())
+}
+
 async fn set_position(conn: &mut SqliteConnection, from: i64, to: i64) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE collections SET navigation_position = ? WHERE navigation_position = ?")
-        .bind(to)
-        .bind(from)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE collections SET navigation_position = ? WHERE navigation_position = ? RETURNING slug",
+    )
+    .bind(to)
+    .bind(from)
+    .fetch_one(conn)
+    .await?;
+
     Ok(())
 }
 
@@ -333,6 +382,10 @@ async fn set_position(conn: &mut SqliteConnection, from: i64, to: i64) -> Result
 pub enum Error {
     #[snafu(display("Failed to create collection: {source}"))]
     Create { source: sqlx::Error },
+    #[snafu(display("Failed to retire collection: {source}"))]
+    Retire { source: sqlx::Error },
+    #[snafu(display("Choose another landing collection before deleting this one."))]
+    RetireLanding,
     #[snafu(display("Failed to edit collection: {source}"))]
     Edit { source: sqlx::Error },
     #[snafu(display("Enter a title."))]
@@ -378,6 +431,31 @@ mod tests {
         Tag::new("travel".into()).save(&mut conn).await.unwrap();
         drop(conn);
         pool
+    }
+
+    #[sqlx::test]
+    async fn retire_a_non_landing_collection_rolls_back_incomplete_writes() {
+        for trigger in [
+            "CREATE TRIGGER skip_last_position BEFORE UPDATE OF navigation_position ON collections
+             WHEN OLD.navigation_position = (SELECT MAX(navigation_position) FROM collections)
+             BEGIN SELECT RAISE(IGNORE); END",
+            "CREATE TRIGGER skip_reservation BEFORE INSERT ON retired_collections
+             BEGIN SELECT RAISE(IGNORE); END",
+        ] {
+            let pool = catalog().await;
+            let mut conn = pool.acquire().await.unwrap();
+            let before = Collection::list(&mut conn).await.unwrap();
+            sqlx::query(trigger).execute(&mut *conn).await.unwrap();
+
+            Collection::retire(&mut conn, "street").await.unwrap_err();
+            assert_eq!(Collection::list(&mut conn).await.unwrap(), before);
+            assert!(
+                Collection::retired_slugs(&mut conn)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[sqlx::test]

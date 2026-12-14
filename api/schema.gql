@@ -155,6 +155,7 @@ type RootQuery {
 	exifMeta(id: ID!): ExifMeta!
 	tag(name: String!): Tag!
 	fujifilmRecipes(filmSimulation: String!): [FujifilmRecipe!]!
+	retiredCollectionSlugs: [String!]!
 	collections: [Collection!]!
 }
 

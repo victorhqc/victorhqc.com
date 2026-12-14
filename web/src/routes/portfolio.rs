@@ -47,6 +47,9 @@ pub async fn portfolio_collection(
     data: web::Data<AppState>,
     req: HttpRequest,
 ) -> Result<impl Responder> {
+    if data.prefetched.is_retired(&path) {
+        return Ok(permanent_landing_redirect());
+    }
     let collection = get_collection(&path, &data.prefetched)?;
     render_collection(collection, &data, &req)
 }
@@ -134,26 +137,13 @@ pub async fn collection_photo(
     req: HttpRequest,
 ) -> Result<impl Responder> {
     let (name, id) = path.into_inner();
+    if data.prefetched.is_retired(&name) {
+        return photo_redirect(&data.prefetched, id);
+    }
     let collection = get_collection(&name, &data.prefetched)?;
 
     let Some(photo) = photo_for_view(&collection.photos, &id) else {
-        let destination = match data.prefetched.fallback_for(&id) {
-            PhotoFallback::Collection(slug) => {
-                let name = utf8_percent_encode(slug, PATH_SEGMENT_ESCAPE);
-                let id = utf8_percent_encode(&id, PATH_SEGMENT_ESCAPE);
-                format!("/photography/{name}/{id}")
-            }
-            PhotoFallback::Uncategorized => "/photography".to_string(),
-            PhotoFallback::Deleted => {
-                return Ok(HttpResponse::MovedPermanently()
-                    .insert_header((LOCATION, "/photography"))
-                    .finish());
-            }
-            PhotoFallback::Unknown => return Err(Error::UnknownPhoto { id }.into()),
-        };
-        return Ok(HttpResponse::Found()
-            .insert_header((LOCATION, destination))
-            .finish());
+        return photo_redirect(&data.prefetched, id);
     };
 
     let ua = get_user_agent(&req);
@@ -172,6 +162,28 @@ pub async fn collection_photo(
     let content = render_content(args)?;
 
     Ok(HttpResponse::Ok().body(content))
+}
+
+fn permanent_landing_redirect() -> HttpResponse {
+    HttpResponse::MovedPermanently()
+        .insert_header((LOCATION, "/photography"))
+        .finish()
+}
+
+fn photo_redirect(prefetched: &PrefetchedCollections, id: String) -> Result<HttpResponse> {
+    let destination = match prefetched.fallback_for(&id) {
+        PhotoFallback::Collection(slug) => {
+            let name = utf8_percent_encode(slug, PATH_SEGMENT_ESCAPE);
+            let id = utf8_percent_encode(&id, PATH_SEGMENT_ESCAPE);
+            format!("/photography/{name}/{id}")
+        }
+        PhotoFallback::Uncategorized => "/photography".to_string(),
+        PhotoFallback::Deleted => return Ok(permanent_landing_redirect()),
+        PhotoFallback::Unknown => return Err(Error::UnknownPhoto { id }.into()),
+    };
+    Ok(HttpResponse::Found()
+        .insert_header((LOCATION, destination))
+        .finish())
 }
 
 fn get_collection<'a>(
