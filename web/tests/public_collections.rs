@@ -1,3 +1,5 @@
+#[path = "public_collections/publication.rs"]
+mod publication;
 #[path = "public_collections/site.rs"]
 mod site;
 
@@ -8,6 +10,210 @@ use site::{LEGACY_SLUGS, Site};
 const DESCRIBED_PHOTO: &str =
     "UPDATE photos SET description = 'Rain & light: <dusk>!' WHERE id = 'street-earlier';";
 const MOBILE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Mobile/15E148";
+
+const OLD_LINK: &str = "/photography/street/street-middle";
+const UNCATEGORIZED: &str = "DELETE FROM photo_tags WHERE photo_id = 'street-middle';";
+
+async fn assert_redirect(site: &Site, destination: &str) {
+    let response = site.get(OLD_LINK).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()["location"], destination);
+    let page = site.page(destination).await;
+    assert_eq!(
+        page.class_attributes("progressive-image", "alt"),
+        ["street-middle"]
+    );
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn honor_a_still_valid_collection_link() {
+    let site = Site::try_start(
+        "INSERT INTO photo_tags (id, tag_id, photo_id)
+         SELECT 'shared', id, 'street-middle' FROM tags
+         WHERE name = (SELECT source_tag FROM collections WHERE is_landing);",
+        49,
+        &[],
+    )
+    .await
+    .unwrap();
+    let response = site.get(OLD_LINK).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("location"));
+    let page = site.page(OLD_LINK).await;
+    assert_eq!(
+        page.class_attributes("progressive-image", "alt"),
+        ["street-middle"]
+    );
+    for (class, id) in [
+        ("prev-photo-ref", "street-earlier"),
+        ("next-photo-ref", "street-later"),
+    ] {
+        assert_eq!(
+            page.class_attributes(class, "hx-push-url"),
+            [format!("/photography/street/{id}")]
+        );
+    }
+    let next = page.class_attributes("one-photo__right-arrow", "hx-get")[0];
+    let fragment = site.page(next).await;
+    assert_eq!(
+        fragment.class_attributes("progressive-image", "alt"),
+        ["street-later"]
+    );
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn prefer_the_landing_collection_for_an_obsolete_link() {
+    let site = Site::start(
+        "UPDATE photo_tags SET tag_id = 'film' WHERE photo_id = 'street-middle';
+         INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('shared', 'berlin', 'street-middle');
+         UPDATE collections SET is_landing = FALSE WHERE is_landing;
+         UPDATE collections SET is_landing = TRUE WHERE slug = 'berlin';",
+    )
+    .await;
+    assert_redirect(&site, "/photography/berlin/street-middle").await;
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn use_another_surviving_collection() {
+    let site =
+        Site::start("UPDATE photo_tags SET tag_id = 'film' WHERE photo_id = 'street-middle';")
+            .await;
+    assert_redirect(&site, "/photography/film/street-middle").await;
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn break_ties_using_published_navigation_order() {
+    let memberships = "UPDATE photo_tags SET tag_id = 'film' WHERE photo_id = 'street-middle';
+        INSERT INTO photo_tags (id, tag_id, photo_id) VALUES ('shared', 'travel', 'street-middle');
+        INSERT INTO collections (slug, title, source_tag, navigation_position)
+        VALUES ('travel-photos', 'Travel', 'travel', 9);";
+    let site = Site::start(memberships).await;
+    assert_redirect(&site, "/photography/film/street-middle").await;
+    drop(site);
+
+    let reordered = Site::start(&format!(
+        "{memberships}
+         UPDATE collections SET navigation_position = 10 WHERE slug = 'film';
+         UPDATE collections SET navigation_position = 3 WHERE slug = 'travel-photos';
+         UPDATE collections SET navigation_position = 9 WHERE slug = 'film';"
+    ))
+    .await;
+    assert_redirect(&reordered, "/photography/travel-photos/street-middle").await;
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn lose_and_regain_membership() {
+    let site = Site::start(UNCATEGORIZED).await;
+    let response = site.get(OLD_LINK).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(response.headers()["location"], "/photography");
+    for path in ["/photography", "/photography/street"] {
+        let gallery = site.page(path).await;
+        assert!(
+            !gallery
+                .attributes("img", "hx-push-url")
+                .iter()
+                .any(|url| url.ends_with("/street-middle"))
+        );
+    }
+    let result: Value = site
+        .client
+        .post(format!("{}/graphql", site.api_url))
+        .json(&json!({
+            "query": r#"{ photo(id: "street-middle") { id } collections { photos { id } } }"#,
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["data"]["photo"]["id"], "street-middle", "{result}");
+    for collection in result["data"]["collections"].as_array().unwrap() {
+        assert!(
+            collection["photos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|photo| photo["id"] != "street-middle")
+        );
+    }
+    drop(site);
+
+    let restored = Site::start("").await;
+    let page = restored.page(OLD_LINK).await;
+    assert_eq!(
+        page.class_attributes("progressive-image", "alt"),
+        ["street-middle"]
+    );
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn lose_and_regain_membership_keeps_direct_image_access() {
+    use actix_web::{App, HttpServer, web};
+
+    let storage = HttpServer::new(|| {
+        App::new().route(
+            "/test-photos/street-middle_Webp_Sm",
+            web::get().to(|| async { "fixture image" }),
+        )
+    })
+    .workers(1)
+    .bind(("127.0.0.1", 0))
+    .unwrap();
+    let endpoint = format!("http://{}", storage.addrs()[0]);
+    let server = storage.run();
+    let handle = server.handle();
+    actix_web::rt::spawn(server);
+    let site = Site::try_start(
+        UNCATEGORIZED,
+        0,
+        &[
+            ("AWS_ENDPOINT_URL", &endpoint),
+            ("AWS_ENDPOINT_URL_S3", &endpoint),
+            ("AWS_ACCESS_KEY_ID", "fixture"),
+            ("AWS_SECRET_ACCESS_KEY", "fixture"),
+        ],
+    )
+    .await
+    .unwrap();
+    let response = site
+        .client
+        .get(format!("{}/v1/images/Sm/street-middle", site.api_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "image/webp");
+    assert_eq!(response.bytes().await.unwrap(), "fixture image");
+    handle.stop(false).await;
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn a_catalog_read_failure_is_not_missing_membership() {
+    let Err(log) = Site::try_start("DROP TABLE photo_tags;", 0, &[]).await else {
+        panic!("Web served a catalog without readable memberships");
+    };
+    assert!(log.contains("Prefetch"), "{log}");
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn do_not_redirect_unknown_photos() {
+    let site = Site::start("").await;
+    let response = site.get("/photography/street/never-existed").await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(!response.headers().contains_key("location"));
+}
 
 #[actix_web::test]
 #[ignore = "requires the API binary; see DEVELOPMENT.md"]

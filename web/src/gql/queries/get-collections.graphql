@@ -1,9 +1,12 @@
-query GetCollections($max: Int) {
+query GetCollections {
+  activePhotos: photos(input: {}) {
+    id
+  }
   collections {
     slug
     title
     isLanding
-    photos(maxResults: $max) {
+    photos {
       id
       title
       description

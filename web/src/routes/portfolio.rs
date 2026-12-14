@@ -2,10 +2,13 @@ use super::context::{RenderArgs, TemplateKind, render_content};
 use super::get_user_agent;
 use crate::{
     analytics,
-    prefetch::{Collection, Photo, PrefetchedCollections},
+    prefetch::{Collection, Photo, PhotoFallback, PrefetchedCollections},
     state::AppState,
 };
-use actix_web::{HttpRequest, HttpResponse, Responder, Result, error::ResponseError, get, web};
+use actix_web::{
+    HttpRequest, HttpResponse, Responder, Result, error::ResponseError, get,
+    http::header::LOCATION, web,
+};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use snafu::prelude::*;
 use tera::Context;
@@ -107,7 +110,7 @@ pub async fn ajax_one_photo(
     let collection = get_collection(&name, &data.prefetched)?;
     let mut context = Context::new();
 
-    let photo = photo_for_view(&collection.photos, &id)?;
+    let photo = photo_for_view(&collection.photos, &id).context(UnknownPhotoSnafu { id })?;
     context.insert("collection_route", &CollectionRoute::from(collection));
     context.insert("photo", &photo);
 
@@ -130,12 +133,26 @@ pub async fn collection_photo(
     data: web::Data<AppState>,
     req: HttpRequest,
 ) -> Result<impl Responder> {
-    let ua = get_user_agent(&req);
     let (name, id) = path.into_inner();
     let collection = get_collection(&name, &data.prefetched)?;
-    let mut context = Context::new();
 
-    let photo = photo_for_view(&collection.photos, &id)?;
+    let Some(photo) = photo_for_view(&collection.photos, &id) else {
+        let destination = match data.prefetched.fallback_for(&id) {
+            PhotoFallback::Collection(slug) => {
+                let name = utf8_percent_encode(slug, PATH_SEGMENT_ESCAPE);
+                let id = utf8_percent_encode(&id, PATH_SEGMENT_ESCAPE);
+                format!("/photography/{name}/{id}")
+            }
+            PhotoFallback::Uncategorized => "/photography".to_string(),
+            PhotoFallback::Unknown => return Err(Error::UnknownPhoto { id }.into()),
+        };
+        return Ok(HttpResponse::Found()
+            .insert_header((LOCATION, destination))
+            .finish());
+    };
+
+    let ua = get_user_agent(&req);
+    let mut context = Context::new();
     insert_collection_menu(&mut context, collection, &data.prefetched);
     context.insert("photo", &photo);
 
@@ -161,15 +178,14 @@ fn get_collection<'a>(
         .context(UnknownCollectionSnafu { name })
 }
 
-fn photo_for_view<'a>(photos: &'a [Photo], id: &str) -> Result<PortfolioPhoto<'a>, Error> {
+fn photo_for_view<'a>(photos: &'a [Photo], id: &str) -> Option<PortfolioPhoto<'a>> {
     let (index, photo) = photos
         .iter()
         .enumerate()
-        .find(|(_, photo)| photo.id == id)
-        .context(UnknownPhotoSnafu { id })?;
+        .find(|(_, photo)| photo.id == id)?;
     let len = photos.len();
 
-    Ok(PortfolioPhoto {
+    Some(PortfolioPhoto {
         photo,
         next_id: &photos[(index + 1) % len].id,
         prev_id: &photos[(index + len - 1) % len].id,
@@ -195,20 +211,23 @@ fn insert_collection_menu(
     context.insert("available_collections", &menu);
 }
 
+const PATH_SEGMENT_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 impl From<&Collection> for CollectionRoute {
     fn from(value: &Collection) -> Self {
-        const SLUG_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC
-            .remove(b'-')
-            .remove(b'.')
-            .remove(b'_')
-            .remove(b'~');
-        let name = utf8_percent_encode(&value.slug, SLUG_ESCAPE).to_string();
+        let name = utf8_percent_encode(&value.slug, PATH_SEGMENT_ESCAPE).to_string();
         let ajax_path = format!("/collection/{name}");
+
         let path = if value.is_landing {
             "/photography".to_string()
         } else {
             format!("/photography/{name}")
         };
+
         Self {
             name,
             path,

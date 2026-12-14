@@ -31,19 +31,29 @@ pub const LEGACY_SLUGS: [&str; 9] = [
 
 const WEB_BINARY: &str = env!("CARGO_BIN_EXE_web-victorhqc-com");
 const WEB_DIR: &str = env!("CARGO_MANIFEST_DIR");
+pub const CATALOG_NAME: &str = "api_victorhqc_com.db";
 
 pub struct Site {
     pub client: Client,
     pub api_url: String,
     web: Server,
-    _api: Server,
-    _dir: TempDir,
+    api: Server,
+    dir: TempDir,
 }
 
 impl Site {
     pub async fn start(change: &str) -> Self {
+        Self::try_start(change, 0, &[]).await.unwrap()
+    }
+
+    pub async fn try_start(
+        change: &str,
+        extra_street_photos: usize,
+        api_env: &[(&str, &str)],
+    ) -> Result<Self, String> {
         let api_binary =
             Path::new(WEB_BINARY).with_file_name(format!("api-victorhqc-com{EXE_SUFFIX}"));
+
         assert!(
             api_binary.is_file(),
             "Missing {}. Build the API first as shown in the README.",
@@ -51,33 +61,36 @@ impl Site {
         );
 
         let dir = tempfile::tempdir().unwrap();
-        let catalog = catalog(dir.path(), change).await;
+        let catalog = catalog(dir.path(), change, extra_street_photos).await;
         let analytics = database(dir.path().join("analytics.db")).await;
+
         sqlx::migrate!("./migrations")
             .run(&analytics)
             .await
             .unwrap();
+
         analytics.close().await;
+
         fs::create_dir(dir.path().join("api")).unwrap();
 
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let mut api = Server::start(
-            &api_binary,
-            dir.path(),
-            "ROCKET_PORT",
-            &[
-                ("ROCKET_ADDRESS", "127.0.0.1"),
-                ("ROCKET_DATABASE_URL", &catalog),
-                ("AWS_BUCKET_NAME", "test-photos"),
-                ("AWS_REGION", "us-east-1"),
-                ("AWS_EC2_METADATA_DISABLED", "true"),
-            ],
-        );
-        api.wait_until_ready(&client).await;
+
+        let mut settings = vec![
+            ("ROCKET_ADDRESS", "127.0.0.1"),
+            ("ROCKET_DATABASE_URL", catalog.as_str()),
+            ("AWS_BUCKET_NAME", "test-photos"),
+            ("AWS_REGION", "us-east-1"),
+            ("AWS_EC2_METADATA_DISABLED", "true"),
+        ];
+        settings.extend_from_slice(api_env);
+        let mut api = Server::start(&api_binary, dir.path(), "ROCKET_PORT", &settings);
+        api.wait_until_ready(&client).await?;
+
         let mut web = Server::start(
             Path::new(WEB_BINARY),
             dir.path(),
@@ -93,15 +106,31 @@ impl Site {
                 ),
             ],
         );
-        web.wait_until_ready(&client).await;
+        web.wait_until_ready(&client).await?;
 
-        Self {
+        Ok(Self {
             client,
             api_url: api.url.clone(),
             web,
-            _api: api,
-            _dir: dir,
-        }
+            api,
+            dir,
+        })
+    }
+
+    pub fn catalog_path(&self) -> PathBuf {
+        self.dir.path().join(CATALOG_NAME)
+    }
+
+    pub async fn restart(&mut self, request: &str) {
+        let server = match request {
+            "{{ api_service_name }}" => &mut self.api,
+            "{{ web_service_name }}" => &mut self.web,
+            _ => panic!("Unexpected service request: {request}"),
+        };
+        server.process.kill().unwrap();
+        server.process.wait().unwrap();
+        server.process = server.command.spawn().unwrap();
+        server.wait_until_ready(&self.client).await.unwrap();
     }
 
     pub fn web_url(&self, path: &str) -> String {
@@ -126,6 +155,7 @@ impl Site {
             .unwrap();
         let status = response.status();
         let html = response.text().await.unwrap();
+
         assert!(status.is_success(), "{path} returned {status}: {html}");
         Page::parse(html)
     }
@@ -134,6 +164,7 @@ impl Site {
 struct Server {
     url: String,
     log: PathBuf,
+    command: Command,
     process: Child,
 }
 
@@ -143,6 +174,7 @@ impl Server {
         let port = listener.local_addr().unwrap().port();
         let log = dir.join(binary.file_name().unwrap()).with_extension("log");
         let file = File::create(&log).unwrap();
+
         let mut command = Command::new(binary);
         command
             .current_dir(dir)
@@ -152,18 +184,22 @@ impl Server {
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
+
         drop(listener);
+
         let process = command.spawn().unwrap();
 
         Self {
             url: format!("http://127.0.0.1:{port}"),
             log,
+            command,
             process,
         }
     }
 
-    async fn wait_until_ready(&mut self, client: &Client) {
+    async fn wait_until_ready(&mut self, client: &Client) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(15);
+
         while Instant::now() < deadline && self.process.try_wait().unwrap().is_none() {
             if let Ok(response) = client
                 .get(&self.url)
@@ -172,21 +208,24 @@ impl Server {
                 .await
             {
                 let status = response.status();
+
                 assert!(
                     status.is_success(),
                     "{} returned {status}: {}",
                     self.url,
                     response.text().await.unwrap()
                 );
-                return;
+                return Ok(());
             }
+
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!(
+
+        Err(format!(
             "{} did not start:\n{}",
             self.log.display(),
             fs::read_to_string(&self.log).unwrap()
-        );
+        ))
     }
 }
 
@@ -211,10 +250,11 @@ async fn database(path: PathBuf) -> SqlitePool {
     .unwrap()
 }
 
-async fn catalog(dir: &Path, change: &str) -> String {
-    let path = dir.join("catalog.db");
+async fn catalog(dir: &Path, change: &str, extra_street_photos: usize) -> String {
+    let path = dir.join(CATALOG_NAME);
     let pool = database(path.clone()).await;
     migrate(&pool).await.unwrap();
+
     for tag in LEGACY_SLUGS.into_iter().chain(["travel", "travel-photos"]) {
         sqlx::query("INSERT INTO tags (id, name, created_at, updated_at) VALUES (?, ?, 0, 0)")
             .bind(tag)
@@ -223,6 +263,7 @@ async fn catalog(dir: &Path, change: &str) -> String {
             .await
             .unwrap();
     }
+
     for tag in LEGACY_SLUGS {
         insert_photo(
             &pool,
@@ -233,6 +274,7 @@ async fn catalog(dir: &Path, change: &str) -> String {
             false,
         )
         .await;
+
         insert_photo(
             &pool,
             tag,
@@ -244,6 +286,19 @@ async fn catalog(dir: &Path, change: &str) -> String {
         .await;
     }
     insert_photo(&pool, "street", "street-middle", 1500, "landscape", false).await;
+
+    for i in 0..extra_street_photos {
+        insert_photo(
+            &pool,
+            "street",
+            &format!("extra-{i}"),
+            i as i64,
+            "landscape",
+            false,
+        )
+        .await;
+    }
+
     insert_photo(
         &pool,
         "portfolio",
@@ -253,6 +308,7 @@ async fn catalog(dir: &Path, change: &str) -> String {
         false,
     )
     .await;
+
     insert_photo(&pool, "travel", "travel-member", 1000, "landscape", false).await;
     insert_photo(&pool, "travel", "travel-hidden", 500, "landscape", true).await;
     insert_photo(
@@ -264,8 +320,10 @@ async fn catalog(dir: &Path, change: &str) -> String {
         false,
     )
     .await;
+
     sqlx::raw_sql(change).execute(&pool).await.unwrap();
     pool.close().await;
+
     sqlite_url(&path)
 }
 
