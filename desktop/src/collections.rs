@@ -1,6 +1,9 @@
 use crate::{
     app::run_in_background,
-    components::{DesktopIcon, compact_tag, confirm_discard, confirm_empty_homepage, fuzzy_match},
+    components::{
+        DesktopIcon, compact_tag, confirm_destructive, confirm_discard, confirm_empty_homepage,
+        fuzzy_match,
+    },
 };
 use core_victorhqc_com::{
     models::{
@@ -20,7 +23,7 @@ use gpui_kit::{
         h_flex,
         input::{Input, InputState},
         label::Label,
-        menu::{ContextMenuExt, PopupMenuItem},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
         select::{SearchableVec, Select, SelectItem, SelectState},
         sidebar::{Sidebar, SidebarMenu, SidebarMenuItem},
         v_flex,
@@ -198,7 +201,9 @@ impl CollectionForm {
             FormTarget::Edit { original, .. } => original.title.clone(),
             FormTarget::Create(_) => String::new(),
         };
+
         let has_tags = !tags.is_empty();
+
         let tag = cx.new(|cx| {
             let items = tags.into_iter().map(SourceTag).collect::<Vec<_>>();
             let mut select =
@@ -224,6 +229,7 @@ impl CollectionForm {
 
         let title = self.title.read(cx).value();
         let title = (title.as_ref() != original.title).then(|| title.to_string());
+
         let tag = self
             .tag
             .read(cx)
@@ -261,6 +267,9 @@ enum CatalogEdit {
     SetLanding {
         slug: String,
     },
+    Retire {
+        slug: String,
+    },
 }
 
 impl CatalogEdit {
@@ -276,7 +285,9 @@ impl CatalogEdit {
                 Self::Append { .. } => CollectionError::Create { source },
                 Self::Move { .. } => CollectionError::Reorder { source },
                 Self::SetLanding { .. } => CollectionError::Landing { source },
+                Self::Retire { .. } => CollectionError::Retire { source },
             })?;
+
         match self {
             Self::Update { slug, title, tag } => {
                 Collection::edit(
@@ -297,6 +308,7 @@ impl CatalogEdit {
             Self::SetLanding { slug } => {
                 Collection::set_landing(&mut conn, slug, allow_empty_homepage).await?;
             }
+            Self::Retire { slug } => Collection::retire(&mut conn, slug).await?,
         }
         Collection::list(&mut conn).await
     }
@@ -518,6 +530,28 @@ impl CatalogView {
         self.edit(CatalogEdit::Append { title, slug, tag }, window, cx);
     }
 
+    fn confirm_retirement(
+        &mut self,
+        collection: &Collection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slug = collection.slug.clone();
+        confirm_destructive(
+            self.locale,
+            &t!(
+                "remove_collection",
+                locale = self.locale,
+                title = &collection.title
+            ),
+            Some(&self.text("remove_collection_links")),
+            ["cancel", "delete"],
+            window,
+            cx,
+            move |view, window, cx| view.edit(CatalogEdit::Retire { slug }, window, cx),
+        );
+    }
+
     fn edit(&mut self, edit: CatalogEdit, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -598,6 +632,11 @@ impl CatalogView {
             CollectionError::InvalidTitle => self.text("required_title"),
             CollectionError::InactiveSourceTag { .. } => self.text("inactive_tag"),
             CollectionError::SlugInUse { .. } => self.text("slug_in_use"),
+            CollectionError::RetireLanding => self.text("change_landing_first"),
+            CollectionError::Retire { .. } => {
+                eprintln!("{error}");
+                self.text("remove_collection_failed")
+            }
             CollectionError::List { .. } => {
                 eprintln!("{error}");
                 self.text("list_failed")
@@ -728,13 +767,14 @@ impl CatalogView {
             title = &collection.title,
         );
         let position = collection.navigation_position;
-        let collection_to_edit = collection.clone();
-        let slug = collection.slug.clone();
-        let view = cx.weak_entity();
-        let edit_label = self.text("edit");
-        let set_landing = self.text("set_landing");
+        let actions = t!(
+            "collection_actions",
+            locale = self.locale,
+            title = &collection.title
+        )
+        .into_owned();
+        let menu = self.collection_menu(collection.clone(), cx);
         let busy = self.busy || self.form.is_some();
-        let disabled = collection.is_landing || busy;
         let payload = DraggedCollection {
             slug: collection.slug.clone(),
             title: collection.title.clone().into(),
@@ -792,36 +832,67 @@ impl CatalogView {
                         .text_sm(),
                 )
             })
-            .context_menu(move |menu, _, _| {
-                let editor = view.clone();
-                let collection = collection_to_edit.clone();
-                let menu = menu.item(
-                    PopupMenuItem::new(edit_label.clone())
-                        .icon(DesktopIcon::Pencil)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            let _ = editor.update(cx, |view, cx| {
-                                view.open_editor(collection.clone(), window, cx);
-                            });
-                        }),
-                );
-                let view = view.clone();
-                let slug = slug.clone();
-                menu.separator().item(
-                    PopupMenuItem::new(set_landing.clone())
-                        .icon(DesktopIcon::House)
-                        .disabled(disabled)
-                        .on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |view, cx| {
-                                view.edit(
-                                    CatalogEdit::SetLanding { slug: slug.clone() },
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }),
-                )
-            })
+            .child(
+                Button::new(format!("collection-actions-{}", collection.slug))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label(actions.clone())
+                    .tooltip(actions)
+                    .dropdown_menu(menu.clone()),
+            )
+            .context_menu(menu)
+    }
+
+    fn collection_menu(
+        &self,
+        collection_to_edit: Collection,
+        cx: &Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + use<> {
+        let view = cx.weak_entity();
+        let edit_label = self.text("edit");
+        let set_landing = self.text("set_landing");
+        let delete = self.text("delete");
+        let busy = self.busy || self.form.is_some();
+        let disabled = collection_to_edit.is_landing || busy;
+        move |menu, _, _| {
+            let landing = view.clone();
+            let slug = collection_to_edit.slug.clone();
+            let menu = menu.item(
+                PopupMenuItem::new(set_landing.clone())
+                    .icon(DesktopIcon::House)
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = landing.update(cx, |view, cx| {
+                            view.edit(CatalogEdit::SetLanding { slug: slug.clone() }, window, cx);
+                        });
+                    }),
+            );
+            let editor = view.clone();
+            let collection = collection_to_edit.clone();
+            let menu = menu.separator().item(
+                PopupMenuItem::new(edit_label.clone())
+                    .icon(DesktopIcon::Pencil)
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        let _ = editor.update(cx, |view, cx| {
+                            view.open_editor(collection.clone(), window, cx);
+                        });
+                    }),
+            );
+            let view = view.clone();
+            let collection = collection_to_edit.clone();
+            menu.separator().item(
+                PopupMenuItem::new(delete.clone())
+                    .icon(DesktopIcon::Trash)
+                    .disabled(disabled)
+                    .on_click(move |_, window, cx| {
+                        let _ = view.update(cx, |view, cx| {
+                            view.confirm_retirement(&collection, window, cx);
+                        });
+                    }),
+            )
+        }
     }
 
     fn render_collections(&self, cx: &mut Context<Self>) -> impl IntoElement {

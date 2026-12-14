@@ -81,7 +81,7 @@ impl Catalog {
         });
     }
 
-    fn cli(&self, args: &[&str]) -> Vec<u8> {
+    fn cli_output(&self, args: &[&str]) -> std::process::Output {
         let binary = env::current_exe()
             .unwrap()
             .parent()
@@ -89,12 +89,15 @@ impl Catalog {
             .parent()
             .unwrap()
             .join("cli-victorhqc-com");
-        let output = self
-            .local_command(&binary)
+        self.local_command(&binary)
             .env("DATABASE_URL", &self.db_url)
             .args(args)
             .output()
-            .unwrap_or_else(|error| panic!("Build {} first: {error}", binary.display()));
+            .unwrap_or_else(|error| panic!("Build {} first: {error}", binary.display()))
+    }
+
+    fn cli(&self, args: &[&str]) -> Vec<u8> {
+        let output = self.cli_output(args);
         assert!(output.status.success(), "{output:?}");
         assert!(output.stderr.is_empty(), "{output:?}");
         output.stdout
@@ -691,12 +694,18 @@ async fn drag_a_collection_into_place(cx: &mut TestAppContext) {
 }
 
 fn choose_landing(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str) {
-    choose_action(handle, cx, 2, label);
+    choose_action(handle, cx, "street", 0, label);
 }
 
-fn choose_action(handle: AnyWindowHandle, cx: &mut TestAppContext, index: usize, label: &str) {
+fn choose_action(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    slug: &str,
+    index: usize,
+    label: &str,
+) {
     cx.update_window(handle, |_, window, cx| {
-        window.right_click("collection-street", cx);
+        window.right_click(format!("collection-{slug}"), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -710,11 +719,318 @@ fn choose_action(handle: AnyWindowHandle, cx: &mut TestAppContext, index: usize,
 }
 
 async fn choose_edit(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str) {
-    choose_action(handle, cx, 0, label);
+    choose_action(handle, cx, "street", 2, label);
     cx.wait_for(handle, Duration::from_secs(5), |window, _| {
         window.try_find("save-collection").is_some()
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn delete_only_from_the_appropriate_menu_preserves_a_collection_draft(
+    cx: &mut TestAppContext,
+) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "INSERT INTO collections (slug, title, source_tag, navigation_position)
+         VALUES ('travel', 'Travel', 'travel', 2);",
+    );
+    let before = catalog.snapshot();
+    let handle = catalog.open("en", cx).await;
+    choose_edit(handle, cx, "Edit").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("title", cx);
+        window.press("cmd-a", cx);
+        window.input("Draft", cx);
+        assert!(window.try_find("collection-actions-street").is_none());
+        window.click("collection-actions-travel", cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some("Set as landing collection"));
+        assert_eq!(menu.find(2usize).label(), Some("Edit"));
+        assert_eq!(menu.find(4usize).label(), Some("Delete"));
+        menu.click(4usize, cx);
+        window.press("escape", cx);
+        assert_eq!(window.find("title").value(), Some("Draft"));
+    })
+    .unwrap();
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(catalog.snapshot(), before);
+}
+
+#[gpui_kit::test]
+async fn delete_only_from_the_appropriate_menu_collection_keyboard_access(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    let before = catalog.snapshot();
+    let handle = catalog.open("en", cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        let id = "collection-actions-street";
+        for _ in 0..12 {
+            window.press("tab", cx);
+            if window
+                .try_find(id)
+                .is_some_and(|button| button.focused() == Some(true))
+            {
+                break;
+            }
+        }
+        assert!(
+            window
+                .try_find(id)
+                .is_some_and(|button| button.focused() == Some(true))
+        );
+        assert_eq!(window.find(id).label(), Some("Actions for Street"));
+        window.press("enter", cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert_eq!(
+        cx.pending_prompt().unwrap().0,
+        "Remove the collection “Street”?"
+    );
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(catalog.snapshot(), before);
+}
+
+#[gpui_kit::test]
+async fn cancel_or_recover_from_failure_when_removing_a_collection(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "CREATE TRIGGER block_removal BEFORE DELETE ON collections
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    );
+    let before = catalog.snapshot();
+    let handle = catalog.open("es-MX", cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click("collection-street", cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    let (message, detail) = cx.pending_prompt().expect("keyboard confirmation");
+    assert_eq!(message, "¿Eliminar la colección «Street»?");
+    assert_eq!(
+        detail,
+        "Se conservarán todas las fotos. Al publicar, los enlaces a la colección abrirán Fotografía. \
+         Los de cada foto la mostrarán en otra colección o, si no queda ninguna, abrirán Fotografía."
+    );
+    cx.simulate_prompt_answer("Cancelar");
+    cx.run_until_parked();
+    assert_eq!(catalog.snapshot(), before);
+    choose_action(handle, cx, "street", 4, "Eliminar");
+    cx.simulate_prompt_answer("Eliminar");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("catalog-error").is_some()
+    })
+    .await;
+    assert_eq!(catalog.snapshot(), before);
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(
+            window.find("catalog-error").value(),
+            Some("No se pudo eliminar la colección. Inténtalo de nuevo.")
+        );
+        assert!(window.find("collection-street").visible());
+    })
+    .unwrap();
+    catalog.seed("DROP TRIGGER block_removal");
+    choose_action(handle, cx, "street", 4, "Eliminar");
+    cx.simulate_prompt_answer("Eliminar");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("collection-street").is_none() && window.try_find("catalog-error").is_none()
+    })
+    .await;
+}
+
+fn catalog_with_shared_landscape() -> Catalog {
+    let catalog = Catalog::new();
+    catalog.seed(
+        "UPDATE collections SET source_tag = 'travel' WHERE is_landing;
+         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
+         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+         VALUES ('cityscape', 'City', 'city.jpg', 'JPEG', 0, 0);
+         INSERT INTO photo_tags (id, tag_id, photo_id)
+         VALUES ('one', 'city', 'cityscape'), ('two', 'tag-travel', 'cityscape');",
+    );
+    catalog
+}
+
+#[gpui_kit::test]
+async fn protect_the_homepage_until_another_collection_is_designated(cx: &mut TestAppContext) {
+    let catalog = catalog_with_shared_landscape();
+    let before = catalog.snapshot();
+    let original = before[0]["slug"].as_str().unwrap();
+    let handle = catalog.open("en", cx).await;
+    choose_action(handle, cx, original, 4, "Delete");
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(catalog.snapshot(), before);
+    cx.update_window(handle, |_, window, cx| window.press("escape", cx))
+        .unwrap();
+
+    choose_landing(handle, cx, "Set as landing collection");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.within("row-street").try_find("landing").is_some()
+    })
+    .await;
+    choose_action(handle, cx, original, 4, "Delete");
+    assert_eq!(
+        cx.pending_prompt()
+            .expect("former landing collection must be deletable")
+            .0,
+        "Remove the collection “Portfolio”?"
+    );
+    cx.simulate_prompt_answer("Delete");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find(format!("collection-{original}")).is_none()
+            && window.within("row-street").try_find("landing").is_some()
+    })
+    .await;
+    let mut street = before[1].clone();
+    street["is_landing"] = json!(true);
+    street["navigation_position"] = json!(0);
+    assert_eq!(catalog.snapshot(), json!([street]));
+    assert_eq!(catalog.member_ids("street"), ["cityscape"]);
+}
+
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn delete_a_photo_from_details_without_publishing(cx: &mut TestAppContext) {
+    let Some(db_url) = guarded_catalog_url() else {
+        let catalog = Catalog::new();
+        catalog.seed(
+            "INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+             VALUES ('trip', 'Trip', 'trip.jpg', 'JPEG', 0, 0);",
+        );
+        let inspect = ["inspect", "--id", "trip"];
+        assert!(!catalog.cli(&inspect).is_empty());
+        let stderr = run_guarded(&catalog, "delete_a_photo_from_details_without_publishing");
+        assert!(!stderr.contains(PUBLICATION_ATTEMPT), "{stderr}");
+        let deleted = catalog.cli_output(&inspect);
+        assert!(!deleted.status.success());
+        assert!(deleted.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&deleted.stderr).contains("no rows returned"));
+        return;
+    };
+    let handle = open_catalog(db_url, "en", cx).await;
+    cx.update_window(handle, |_, window, cx| window.click("0-1", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("photo-trip").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| window.click("photo-trip", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("photo-actions").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("photo-actions", cx);
+        window.within("popup-menu").click(0usize, cx);
+    })
+    .unwrap();
+    cx.simulate_prompt_answer("Archive");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("new-photo").is_some() && window.try_find("photo-trip").is_none()
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+#[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
+async fn retire_a_collection_and_keep_its_photos(cx: &mut TestAppContext) {
+    let Some(db_url) = guarded_catalog_url() else {
+        let catalog = Catalog::new();
+        catalog.seed(
+            "UPDATE collections SET source_tag = 'travel' WHERE is_landing;
+             UPDATE collections SET source_tag = 'urban' WHERE slug = 'street';
+             INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'urban', 0, 0);
+             INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
+             VALUES ('shared', 'Shared', 'shared.jpg', 'JPEG', 0, 0),
+                    ('only', 'Exclusive', 'only.jpg', 'JPEG', 0, 0);
+             INSERT INTO photo_tags (id, tag_id, photo_id)
+             VALUES ('a', 'city', 'shared'), ('b', 'city', 'only'), ('c', 'tag-travel', 'shared');",
+        );
+        let tags = catalog.photo_tags();
+        let landing = catalog.list()[0].clone();
+        let stderr = run_guarded(&catalog, "retire_a_collection_and_keep_its_photos");
+        assert!(!stderr.contains(PUBLICATION_ATTEMPT), "{stderr}");
+        assert_eq!(catalog.list(), json!([landing]));
+        assert_eq!(catalog.photo_tags(), tags);
+        assert_eq!(
+            catalog.member_ids(landing["slug"].as_str().unwrap()),
+            ["shared"]
+        );
+        return;
+    };
+    let handle = open_catalog(db_url, "en", cx).await;
+    cx.simulate_window_resize(handle, size(px(1032.), px(1200.)));
+    cx.update_window(handle, |_, window, cx| window.click("0-1", cx))
+        .unwrap();
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("photo-shared").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("by-collection", cx);
+        window.press("cmd-f", cx);
+        window.input("Street", cx);
+        assert_eq!(
+            window.within("group-street").find("section-count").value(),
+            Some("2")
+        );
+        window.click("0-0", cx);
+    })
+    .unwrap();
+    choose_action(handle, cx, "street", 4, "Delete");
+    let (message, detail) = cx.pending_prompt().expect("collection confirmation");
+    assert_eq!(message, "Remove the collection “Street”?");
+    assert_eq!(
+        detail,
+        "All photos will be kept. After publication, collection links will open Photography. \
+         Photo links will open the photo in another collection or, if none remains, Photography."
+    );
+    cx.simulate_prompt_answer("Delete");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("collection-street").is_none()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("0-1", cx);
+        assert_eq!(window.find("photo-search").value(), Some("Street"));
+        assert!(window.try_find("photo-shared").is_none());
+        assert!(window.try_find("photo-only").is_none());
+        window.press("escape", cx);
+        assert!(window.try_find("toggle-group-street").is_none());
+        assert_eq!(window.find_all("section-count").len(), 2);
+        for count in window.find_all("section-count") {
+            assert_eq!(count.value(), Some("1"));
+        }
+        assert!(
+            window
+                .within("photo-shared")
+                .try_find("collection-warning")
+                .is_none()
+        );
+        assert!(
+            window
+                .within("uncategorized-row-0")
+                .find("photo-only")
+                .visible()
+        );
+        assert!(
+            window
+                .within("photo-only")
+                .find("collection-warning")
+                .visible()
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -1126,15 +1442,7 @@ async fn rename_without_repairing_an_unavailable_source(cx: &mut TestAppContext)
 #[gpui_kit::test]
 #[ignore = "requires the CLI binary; see DEVELOPMENT.md"]
 async fn transfer_the_landing_designation(cx: &mut TestAppContext) {
-    let catalog = Catalog::new();
-    catalog.seed(
-        "UPDATE collections SET source_tag = 'travel' WHERE is_landing;
-         INSERT INTO tags (id, name, created_at, updated_at) VALUES ('city', 'street', 0, 0);
-         INSERT INTO photos (id, title, filename, filetype, created_at, updated_at)
-         VALUES ('cityscape', 'City', 'city.jpg', 'JPEG', 0, 0);
-         INSERT INTO photo_tags (id, tag_id, photo_id)
-         VALUES ('one', 'city', 'cityscape'), ('two', 'tag-travel', 'cityscape');",
-    );
+    let catalog = catalog_with_shared_landscape();
     let mut expected = catalog.list();
     let handle = catalog.open("en", cx).await;
     choose_landing(handle, cx, "Set as landing collection");

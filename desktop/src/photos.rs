@@ -1,4 +1,5 @@
 mod card;
+mod delete;
 mod editor;
 mod grid;
 mod heading;
@@ -63,7 +64,14 @@ struct PhotoDetail {
     collections: Vec<Collection>,
     membership: Membership,
     variants: Vec<CatalogVariant>,
-    editor: Option<PhotoEditor>,
+    mode: DetailMode,
+}
+
+enum DetailMode {
+    ReadOnly,
+    Editing(PhotoEditor),
+    Deleting,
+    DeleteFailed,
 }
 
 impl PhotoDetail {
@@ -83,8 +91,15 @@ impl PhotoDetail {
             collections,
             membership,
             variants,
-            editor: None,
+            mode: DetailMode::ReadOnly,
         })
+    }
+
+    fn editor(&self) -> Option<&PhotoEditor> {
+        match &self.mode {
+            DetailMode::Editing(editor) => Some(editor),
+            _ => None,
+        }
     }
 
     fn sm_digest(&self) -> Option<&[u8]> {
@@ -220,7 +235,7 @@ impl Transfer {
 pub(crate) struct PhotosView {
     db_url: String,
     locale: &'static str,
-    photos: Arc<[PhotoCard]>,
+    photos: Arc<Vec<PhotoCard>>,
     search: Option<Entity<InputState>>,
     layout: Layout,
     grid: PhotoGrid,
@@ -380,6 +395,15 @@ impl PhotosView {
         );
     }
 
+    fn refresh_grid(&mut self, cx: &App) {
+        self.grid.refresh(
+            self.layout,
+            &self.photos,
+            self.search_query(cx).trim(),
+            self.text("uncategorized"),
+        );
+    }
+
     fn search_query(&self, cx: &App) -> SharedString {
         self.search
             .as_ref()
@@ -427,12 +451,7 @@ impl PhotosView {
                             card.photo = detail.photo.clone();
                             card.membership = detail.membership.clone();
                             card.sm_digest = detail.sm_digest().map(<[u8]>::to_vec);
-                            view.grid.refresh(
-                                view.layout,
-                                &view.photos,
-                                view.search_query(cx).trim(),
-                                view.text("uncategorized"),
-                            );
+                            view.refresh_grid(cx);
                         }
                         Ok(detail)
                     }
@@ -941,7 +960,8 @@ impl PhotosView {
             window,
             cx,
         );
-        let preview_membership = detail.editor.as_ref().map(|editor| {
+        let editor = detail.editor();
+        let preview_membership = editor.map(|editor| {
             Membership::new(
                 editor.tags.read(cx).selected().to_vec(),
                 &detail.collections,
@@ -949,8 +969,10 @@ impl PhotosView {
         });
         let membership = preview_membership.as_ref().unwrap_or(&detail.membership);
 
-        page.child(if let Some(editor) = &detail.editor {
+        page.child(if let Some(editor) = editor {
             self.edit_actions(editor, cx)
+        } else if matches!(detail.mode, DetailMode::Deleting) {
+            Spinner::new().into_any_element()
         } else {
             h_flex()
                 .gap_2()
@@ -970,17 +992,21 @@ impl PhotosView {
                             view.start_draft(DraftTarget::Replace(replacement.clone()), window, cx);
                         })),
                 )
+                .child(self.photo_actions(cx))
                 .into_any_element()
+        })
+        .when(matches!(detail.mode, DetailMode::DeleteFailed), |page| {
+            page.child(self.render_error(&self.text("archive_photo_failed"), cx))
         })
         .child(
             preview
                 .frame
                 .id("detail-preview")
                 .relative()
-                .h(px(if detail.editor.is_some() { 180. } else { 240. }))
+                .h(px(if editor.is_some() { 180. } else { 240. }))
                 .children(preview.reload),
         )
-        .map(|page| match &detail.editor {
+        .map(|page| match editor {
             Some(editor) => page.child(self.edit_fields(editor, cx)),
             None => page
                 .when_some(detail.photo.description.clone(), |page, text| {

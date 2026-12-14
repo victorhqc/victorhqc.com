@@ -17,6 +17,15 @@ create_collection:
 edit:
   en: Edit
   es-MX: Editar
+delete:
+  en: Delete
+  es-MX: Eliminar
+remove_collection:
+  en: "Remove the collection “%{title}”?"
+  es-MX: "¿Eliminar la colección «%{title}»?"
+remove_collection_links:
+  en: All photos will be kept. After publication, collection links will open Photography. Photo links will open the photo in another collection or, if none remains, Photography.
+  es-MX: Se conservarán todas las fotos. Al publicar, los enlaces a la colección abrirán Fotografía. Los de cada foto la mostrarán en otra colección o, si no queda ninguna, abrirán Fotografía.
 save:
   en: Save
   es-MX: Guardar
@@ -68,6 +77,9 @@ no_active_tags:
 collection_title:
   en: "%{position}. %{title}"
   es-MX: "%{position}. %{title}"
+collection_actions:
+  en: "Actions for %{title}"
+  es-MX: "Acciones para %{title}"
 landing_collection:
   en: Landing collection
   es-MX: Colección inicial
@@ -95,6 +107,12 @@ open_failed:
 save_failed:
   en: Could not save the collection.
   es-MX: No se pudo guardar la colección.
+remove_collection_failed:
+  en: Could not remove the collection. Try again.
+  es-MX: No se pudo eliminar la colección. Inténtalo de nuevo.
+change_landing_first:
+  en: Choose another landing collection first.
+  es-MX: Elige otra colección inicial primero.
 move_failed:
   en: Could not move the collection. Reopen the catalog and try again.
   es-MX: No se pudo mover la colección. Vuelve a abrir el catálogo e inténtalo de nuevo.

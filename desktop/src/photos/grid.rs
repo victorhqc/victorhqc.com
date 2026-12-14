@@ -240,7 +240,7 @@ impl PhotoGrid {
 
     pub(super) fn render(
         &self,
-        photos: Arc<[PhotoCard]>,
+        photos: Arc<Vec<PhotoCard>>,
         locale: &'static str,
         cx: &mut gpui_kit::Context<PhotosView>,
         render_card: impl Fn(&PhotoCard, &mut Window, &mut App) -> Div + 'static,
