@@ -1,24 +1,40 @@
 use crate::{gql::get_collections, requests};
 use snafu::prelude::*;
+use std::collections::HashSet;
 
 pub type Collection = get_collections::GetCollectionsCollections;
 pub type Photo = get_collections::GetCollectionsCollectionsPhotos;
+
+#[derive(Debug, PartialEq)]
+pub enum PhotoFallback<'a> {
+    Collection(&'a str),
+    Uncategorized,
+    Unknown,
+}
 
 #[derive(Debug, Clone)]
 pub struct PrefetchedCollections {
     collections: Vec<Collection>,
     landing_index: usize,
+    active_ids: HashSet<String>,
 }
 
 impl PrefetchedCollections {
-    fn new(collections: Vec<Collection>) -> Result<Self, Error> {
+    fn new(data: get_collections::ResponseData) -> Result<Self, Error> {
+        let collections = data.collections;
         let landing_index = collections
             .iter()
             .position(|collection| collection.is_landing)
             .context(NoLandingCollectionSnafu)?;
+
         Ok(Self {
             collections,
             landing_index,
+            active_ids: data
+                .active_photos
+                .into_iter()
+                .map(|photo| photo.id)
+                .collect(),
         })
     }
 
@@ -35,13 +51,27 @@ impl PrefetchedCollections {
             .iter()
             .find(|collection| collection.slug == slug)
     }
+
+    pub fn fallback_for(&self, id: &str) -> PhotoFallback<'_> {
+        if !self.active_ids.contains(id) {
+            return PhotoFallback::Unknown;
+        }
+
+        let others = self.collections.iter().filter(|c| !c.is_landing);
+        std::iter::once(self.landing())
+            .chain(others)
+            .find(|collection| collection.photos.iter().any(|photo| photo.id == id))
+            .map_or(PhotoFallback::Uncategorized, |collection| {
+                PhotoFallback::Collection(&collection.slug)
+            })
+    }
 }
 
 pub async fn fetch_collections() -> Result<PrefetchedCollections, Error> {
-    let collections = requests::collections::get_collections()
+    let data = requests::collections::get_collections()
         .await
         .context(FetchSnafu)?;
-    PrefetchedCollections::new(collections)
+    PrefetchedCollections::new(data)
 }
 
 #[derive(Debug, Snafu)]
@@ -68,11 +98,28 @@ mod tests {
     }
 
     #[test]
+    fn lose_and_regain_membership_distinguishes_uncategorized_from_unknown() {
+        let prefetched = PrefetchedCollections::new(get_collections::ResponseData {
+            collections: vec![collection("featured", true)],
+            active_photos: vec![get_collections::GetCollectionsActivePhotos {
+                id: "active".into(),
+            }],
+        })
+        .unwrap();
+
+        assert_eq!(
+            prefetched.fallback_for("active"),
+            PhotoFallback::Uncategorized
+        );
+        assert_eq!(prefetched.fallback_for("unknown"), PhotoFallback::Unknown);
+    }
+
+    #[test]
     fn existing_public_navigation_survives_migration_landing_is_designated_not_positional() {
-        let prefetched = PrefetchedCollections::new(vec![
-            collection("first", false),
-            collection("featured", true),
-        ])
+        let prefetched = PrefetchedCollections::new(get_collections::ResponseData {
+            collections: vec![collection("first", false), collection("featured", true)],
+            active_photos: vec![],
+        })
         .unwrap();
 
         assert_eq!(prefetched.landing().slug, "featured");

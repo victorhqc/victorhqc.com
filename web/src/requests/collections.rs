@@ -3,12 +3,12 @@ use graphql_client::{Error as GraphQLError, GraphQLQuery, Response};
 use reqwest::Error as ReqwestError;
 use snafu::prelude::*;
 
-pub async fn get_collections() -> Result<Vec<get_collections::GetCollectionsCollections>, Error> {
+pub async fn get_collections() -> Result<get_collections::ResponseData, Error> {
     let api_host = std::env::var("WEB_INTERNAL_API_HOST")
         .or_else(|_| std::env::var("WEB_API_HOST"))
         .expect("WEB_INTERNAL_API_HOST or WEB_API_HOST is required");
 
-    let request_body = GetCollections::build_query(get_collections::Variables { max: Some(50) });
+    let request_body = GetCollections::build_query(get_collections::Variables {});
 
     let client = reqwest::Client::new();
     let response = client
@@ -26,7 +26,7 @@ pub async fn get_collections() -> Result<Vec<get_collections::GetCollectionsColl
     }
 
     if let Some(data) = response_body.data {
-        return Ok(data.collections);
+        return Ok(data);
     }
 
     Err(Error::NoData)

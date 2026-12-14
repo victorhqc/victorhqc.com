@@ -42,7 +42,9 @@
         owner: "{{ app_user }}"
         group: "{{ app_group }}"
         mode: "0640"
-      notify: restart api service
+      notify:
+        - restart api service
+        - restart web service
 
     - name: Upload web binary
       become: true

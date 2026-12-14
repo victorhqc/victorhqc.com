@@ -367,7 +367,9 @@ WEB_REUSE_REGEXES=true bacon web
 
 Run these commands from the repository root. The tests start the API and website
 on loopback with temporary SQLite catalogs. The tests require the API binary, so
-the default Cargo test command does not run them. The tests do not deploy the site.
+the default Cargo test command does not run them. The catalog publication test
+reads `deploy/playbooks/deploy.yml`, replaces a temporary catalog and restarts
+the local processes in handler order. It does not run Ansible or systemd.
 
 ```sh
 SQLX_OFFLINE=true cargo build --locked -p api-victorhqc-com
