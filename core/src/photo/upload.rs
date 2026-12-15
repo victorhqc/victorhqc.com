@@ -1,4 +1,6 @@
-use super::{PreparedPhoto, PreparedVariant, catalog::VariantMeasurements};
+use super::{
+    PreparedPhoto, PreparedVariant, catalog::VariantMeasurements, exiftool::PhotoMetadata,
+};
 use crate::{
     aws::{
         S3,
@@ -7,11 +9,7 @@ use crate::{
     },
     models::{
         collection::{self, HomepageCoverage},
-        exif_meta::{
-            CameraMaker, ExifMeta, PhotographyDetails,
-            db::Error as ExifError,
-            from_exif::{PhotographyDetailsError, TryFromExifData},
-        },
+        exif_meta::{CameraMaker, ExifMeta, db::Error as ExifError},
         fujifilm::{FujifilmRecipe, db::Error as RecipeError},
         photo::{Error as PhotoError, Photo, db::Error as PhotoDbError},
     },
@@ -29,7 +27,7 @@ use std::path::PathBuf;
 
 pub struct PhotoUpload {
     pub path: PathBuf,
-    pub exif: Vec<ExifData>,
+    pub exif: PhotoMetadata,
     pub prepared: PreparedPhoto,
 }
 
@@ -102,12 +100,10 @@ pub async fn upload_photo(
             (photo, None)
         }
     };
-    let exif = upload.exif.as_slice();
     photo.set_blurhash(upload.prepared.blurhash);
-
-    let details = PhotographyDetails::try_from_exif(exif).context(PhotographySnafu)?;
-    let recipe = find_or_save_recipe(&mut tx, exif, details.camera_maker, recipe_name).await?;
-    let exif = ExifMeta::new(details, &photo, &recipe);
+    let PhotoMetadata { details, tags } = upload.exif;
+    let recipe = find_or_save_recipe(&mut tx, &tags, details.camera_maker, recipe_name).await?;
+    let exif = ExifMeta::new(*details, &photo, &recipe);
     if let Some(tags) = new_tags {
         photo.save(&mut tx).await.context(CatalogSnafu)?;
         photo
@@ -211,8 +207,6 @@ pub enum Error {
     PhotoInput { source: PhotoError },
     #[snafu(display("Failed to save or find photo in the catalog: {source}"))]
     Catalog { source: PhotoDbError },
-    #[snafu(display("Could not find the photography details from EXIF: {source}"))]
-    Photography { source: PhotographyDetailsError },
     #[snafu(display("Failed to save the EXIF data: {source}"))]
     Exif { source: ExifError },
     #[snafu(display("Failed to find or save the Fujifilm recipe: {source}"))]
