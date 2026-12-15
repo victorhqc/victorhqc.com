@@ -239,8 +239,9 @@ processing. Without it, the launcher runs a debug build.
 
 The launcher selects `victorhqc-dev` or `victorhqc-prod` for AWS access.
 Production mode edits the local production catalog; photo uploads go to the
-live bucket. For a custom target, run `SQLX_OFFLINE=true cargo run --locked -p desktop`
-directly with your own environment or `.env`.
+live bucket. For a custom target, run
+`SQLX_OFFLINE=true cargo run --locked -p desktop-victorhqc-com` directly with
+your own environment or `.env`.
 
 1. Click **Add collection** at the end of the list.
 2. Enter a title and a URL slug. Search for an active source tag and select it.
@@ -275,7 +276,7 @@ if both clients show the expected order.
 
 ```sh
 SQLX_OFFLINE=true cargo build --locked -p cli-victorhqc-com
-SQLX_OFFLINE=true cargo test --locked -p desktop --test collections -- --include-ignored
+SQLX_OFFLINE=true cargo test --locked -p desktop-victorhqc-com --test collections -- --include-ignored
 ```
 
 ### Inspect and upload photos on macOS
@@ -354,7 +355,7 @@ To exercise both upload paths on macOS without a bucket or credentials:
 
 ```sh
 SQLX_OFFLINE=true cargo build --locked -p cli-victorhqc-com
-SQLX_OFFLINE=true cargo test --locked -p desktop --test photos -- --include-ignored
+SQLX_OFFLINE=true cargo test --locked -p desktop-victorhqc-com --test photos -- --include-ignored
 ```
 
 The tests use temporary SQLite catalogs and a loopback S3 test target. They

@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
-    desktop::run()
+    desktop_victorhqc_com::run()
 }
 
 #[cfg(not(target_os = "macos"))]

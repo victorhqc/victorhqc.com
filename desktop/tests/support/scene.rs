@@ -52,7 +52,7 @@ impl SceneRecorder {
         text: impl PlatformTextSystem + 'static,
     ) -> HeadlessAppContext {
         let mut cx = self.capture.app(Arc::new(text), self.atlas.clone());
-        cx.update(desktop::init);
+        cx.update(desktop_victorhqc_com::init);
         cx
     }
 

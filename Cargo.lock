@@ -2688,7 +2688,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "desktop"
+name = "desktop-victorhqc-com"
 version = "1.4.1"
 dependencies = [
  "blurhash",

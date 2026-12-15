@@ -8,6 +8,7 @@ use core_victorhqc_com::{
     models::collection::Collection,
     sqlx::{self, Connection, SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions},
 };
+use desktop_victorhqc_com::{catalog_view, init};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Pixels, Role, TestAppContext, Window,
     base::Root,
@@ -146,10 +147,10 @@ async fn open_catalog(
     locale: &'static str,
     cx: &mut TestAppContext,
 ) -> AnyWindowHandle {
-    cx.update(desktop::init);
+    cx.update(init);
     let handle = cx
         .open_window(size(px(820.), px(620.)), |window, cx| {
-            let view = desktop::catalog_view(db_url, locale, window, cx);
+            let view = catalog_view(db_url, locale, window, cx);
             Root::new(view, window, cx)
         })
         .into();
