@@ -438,20 +438,18 @@ mod transfers {
             );
         }
 
-        fn source_with_camera(&self, filename: &str, width: u32, height: u32, mut metadata: Value) {
-            let properties = metadata.as_object_mut().unwrap();
-            properties.extend(
-                json!({
-                    "Aperture": 2.8,
-                    "ShutterSpeed": "1/2000",
-                    "ISO": 800,
-                    "FocalLength": "23.0 mm",
-                    "FocalLength35efl": "23.0 mm (35 mm equivalent: 35.0 mm)",
-                })
-                .as_object()
+        fn source_with_camera(&self, filename: &str, width: u32, height: u32, camera: Value) {
+            let mut metadata = json!({
+                "Aperture": 2.8,
+                "ShutterSpeed": "1/2000",
+                "ISO": 800,
+                "FocalLength": "23.0 mm",
+                "FocalLength35efl": "23.0 mm (35 mm equivalent: 35.0 mm)",
+            });
+            metadata
+                .as_object_mut()
                 .unwrap()
-                .clone(),
-            );
+                .extend(camera.as_object().unwrap().clone());
 
             let dir = self.dir.path();
             let exiftool = dir.join("deps/exiftool");
@@ -644,6 +642,10 @@ mod transfers {
 
     async fn upload_fixture(catalog: &Catalog) -> (String, Transfer) {
         catalog.source("source.jpg", 12, 8);
+        upload_source(catalog).await
+    }
+
+    async fn upload_source(catalog: &Catalog) -> (String, Transfer) {
         let transfer = catalog
             .transfer(
                 &[
@@ -706,6 +708,31 @@ mod transfers {
         );
         assert_ne!(uploaded(&replacement), before);
         assert_eq!(digest().await, uploaded(&replacement));
+    }
+
+    #[tokio::test]
+    async fn upload_a_photo_with_zero_focal_length() {
+        let catalog = Catalog::new().await;
+        catalog.source_with_camera(
+            "source.jpg",
+            12,
+            8,
+            json!({
+                "Model": "M11",
+                "Make": "LEICA",
+                "FocalLength": "0.0 mm",
+                "FocalLength35efl": "0.0 mm",
+            }),
+        );
+        let (id, transfer) = upload_source(&catalog).await;
+        let focal: (f64, f64) =
+            sqlx::query_as("SELECT focal_length, crop_factor FROM exif_metas WHERE photo_id = ?")
+                .bind(&id)
+                .fetch_one(&catalog.pool)
+                .await
+                .unwrap();
+        assert_eq!(focal, (0.0, 1.0));
+        transferred_measurements(&transfer, &id);
     }
 
     #[tokio::test]

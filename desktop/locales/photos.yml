@@ -89,6 +89,15 @@ not_in_collection:
 inspect_failed:
   en: Could not read the photo from the local catalog.
   es-MX: No se pudo leer la foto del catálogo local.
+zero_focal_length_title:
+  en: EXIF focal length is 0 mm
+  es-MX: La distancia focal en los datos EXIF es de 0 mm
+zero_focal_length_upload_help:
+  en: You can upload without a focal length, or cancel and export the JPEG again with corrected EXIF data.
+  es-MX: Puedes subir la foto sin distancia focal o cancelar y volver a exportar el JPEG con los datos EXIF corregidos.
+zero_focal_length_help:
+  en: To show the focal length on the website, export the JPEG with corrected EXIF data and choose “Replace photo”.
+  es-MX: Para mostrar la distancia focal en el sitio, exporta el JPEG con los datos EXIF corregidos y selecciona «Reemplazar foto».
 missing_measurements_title:
   en: Missing measurements
   es-MX: Faltan medidas
@@ -125,9 +134,36 @@ drop_one_jpeg:
 preparing_photo:
   en: Preparing variants…
   es-MX: Preparando variantes…
+prepare_failed_title:
+  en: Could not read the photo
+  es-MX: No se pudo leer la foto
 prepare_failed:
-  en: Could not prepare the source. Check the JPEG and your ExifTool installation.
-  es-MX: No se pudo preparar el archivo de origen. Revisa el JPEG y la instalación de ExifTool.
+  en: Check the JPEG and your ExifTool installation, then choose the file again.
+  es-MX: Revisa el JPEG y la instalación de ExifTool y vuelve a elegir el archivo.
+invalid_exif_field:
+  en: "Missing or invalid EXIF data: %{field}. Export the JPEG with camera metadata and choose the corrected file."
+  es-MX: "Faltan datos EXIF o no son válidos: %{field}. Exporta el JPEG con los metadatos de la cámara y elige el archivo corregido."
+exif_aperture:
+  en: aperture
+  es-MX: apertura
+exif_shutter_speed:
+  en: shutter speed
+  es-MX: velocidad de obturación
+exif_focal_length:
+  en: focal length
+  es-MX: distancia focal
+exif_iso:
+  en: ISO
+  es-MX: ISO
+exif_camera_maker:
+  en: camera manufacturer
+  es-MX: fabricante de la cámara
+exif_camera_model:
+  en: camera model
+  es-MX: modelo de la cámara
+exif_lens_maker:
+  en: lens manufacturer
+  es-MX: fabricante del objetivo
 preview_heading:
   en: Prepared variants
   es-MX: Variantes preparadas

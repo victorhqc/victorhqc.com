@@ -3,6 +3,7 @@ use gpui_kit::component::Icon;
 pub(crate) enum DesktopIcon {
     Archive,
     ArrowLeft,
+    Bug,
     Copy,
     House,
     ImageUp,
@@ -24,6 +25,7 @@ impl DesktopIcon {
         match self {
             DesktopIcon::Archive => include_bytes!("../../assets/icons/archive.svg"),
             DesktopIcon::ArrowLeft => include_bytes!("../../assets/icons/arrow-left.svg"),
+            DesktopIcon::Bug => include_bytes!("../../assets/icons/bug.svg"),
             DesktopIcon::Copy => include_bytes!("../../assets/icons/copy.svg"),
             DesktopIcon::House => include_bytes!("../../assets/icons/house.svg"),
             DesktopIcon::ImageUp => include_bytes!("../../assets/icons/image-up.svg"),
@@ -61,6 +63,7 @@ mod tests {
         let icons = [
             DesktopIcon::Archive,
             DesktopIcon::ArrowLeft,
+            DesktopIcon::Bug,
             DesktopIcon::Copy,
             DesktopIcon::House,
             DesktopIcon::ImageUp,

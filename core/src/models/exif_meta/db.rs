@@ -40,6 +40,19 @@ impl ExifMeta {
         find_by_photo_ids(conn, ids).await
     }
 
+    pub async fn has_zero_focal_length(
+        conn: &mut SqliteConnection,
+        photo_id: &str,
+    ) -> Result<bool, Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM exif_metas WHERE photo_id = ? AND focal_length = 0)",
+        )
+        .bind(photo_id)
+        .fetch_one(conn)
+        .await
+        .context(SqlxSnafu)
+    }
+
     pub async fn save(&self, conn: &mut SqliteConnection) -> Result<String, Error> {
         let exif: DBExifMeta = self.into();
 

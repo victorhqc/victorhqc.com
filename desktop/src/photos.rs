@@ -16,10 +16,15 @@ use card::PhotoCard;
 use core_victorhqc_com::{
     aws::{S3, image_size::ImageVariant},
     db::get_pool,
-    models::{collection::Collection, photo::Photo, tag::Tag},
+    models::{
+        collection::Collection,
+        exif_meta::{ExifMeta, from_exif::PhotographyDetailsError},
+        photo::Photo,
+        tag::Tag,
+    },
     photo::{
         catalog::{CatalogVariant, inspect_variants},
-        exiftool::read_metadata,
+        exiftool::{self, read_metadata},
         is_supported_source, prepare_photo,
         upload::{Error as UploadError, PhotoUpload, UploadOutcome, UploadTarget, upload_photo},
     },
@@ -64,6 +69,7 @@ struct PhotoDetail {
     collections: Vec<Collection>,
     membership: Membership,
     variants: Vec<CatalogVariant>,
+    zero_focal_length: bool,
     mode: DetailMode,
 }
 
@@ -85,12 +91,14 @@ impl PhotoDetail {
         let collections = Collection::list(conn).await?;
         let membership = Membership::new(tags, &collections);
         let variants = inspect_variants(conn, &photo).await?;
+        let zero_focal_length = ExifMeta::has_zero_focal_length(conn, id).await?;
 
         Ok(Self {
             photo,
             collections,
             membership,
             variants,
+            zero_focal_length,
             mode: DetailMode::ReadOnly,
         })
     }
@@ -115,7 +123,12 @@ struct Draft {
     target: DraftTarget,
     recipe: Entity<InputState>,
     stage: Stage,
-    error: Option<SharedString>,
+    error: Option<DraftError>,
+}
+
+enum DraftError {
+    Message(SharedString),
+    Source(SharedString),
 }
 
 impl Draft {
@@ -562,24 +575,42 @@ impl PhotosView {
             };
 
             let _ = view.update_in(cx, |view, _, cx| {
-                let error_label = view.text("prepare_failed");
-
+                let (stage, error) = match prepared {
+                    Ok(Some(source)) => (Stage::Ready(source), None),
+                    Ok(None) => (Stage::ChooseSource, None),
+                    Err(error) => {
+                        eprintln!("{error}");
+                        let message = view.source_error(error.downcast_ref::<exiftool::Error>());
+                        (Stage::ChooseSource, Some(DraftError::Source(message)))
+                    }
+                };
                 if let Page::Draft(draft) = &mut view.page {
-                    draft.stage = match prepared {
-                        Ok(Some(source)) => Stage::Ready(source),
-                        Ok(None) => Stage::ChooseSource,
-                        Err(error) => {
-                            eprintln!("{error}");
-                            draft.error = Some(error_label);
-                            Stage::ChooseSource
-                        }
-                    };
+                    draft.stage = stage;
+                    draft.error = error;
                     cx.notify();
                 }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn source_error(&self, error: Option<&exiftool::Error>) -> SharedString {
+        let Some(exiftool::Error::Photography { source }) = error else {
+            return self.text("prepare_failed");
+        };
+        let field = self.text(match source {
+            PhotographyDetailsError::Aperture => "exif_aperture",
+            PhotographyDetailsError::ShutterSpeed => "exif_shutter_speed",
+            PhotographyDetailsError::FocalLength => "exif_focal_length",
+            PhotographyDetailsError::Iso => "exif_iso",
+            PhotographyDetailsError::CameraMaker => "exif_camera_maker",
+            PhotographyDetailsError::CameraName => "exif_camera_model",
+            PhotographyDetailsError::LensMaker => "exif_lens_maker",
+        });
+        t!("invalid_exif_field", locale = self.locale, field = field)
+            .into_owned()
+            .into()
     }
 
     fn transfer(
@@ -655,7 +686,7 @@ impl PhotosView {
         let error = self.text(key);
 
         if let Page::Draft(draft) = &mut self.page {
-            draft.error = Some(error);
+            draft.error = Some(DraftError::Message(error));
             cx.notify();
         }
     }
@@ -734,12 +765,19 @@ impl PhotosView {
             .min_h_0()
             .gap_4()
             .child(Label::new(self.text(draft.target.heading())).text_xl())
-            .when_some(draft.error.clone(), |this, error| {
-                this.child(
-                    Label::new(error)
+            .when_some(draft.error.as_ref(), |this, error| match error {
+                DraftError::Message(message) => this.child(
+                    Label::new(message.clone())
                         .id("photo-error")
                         .text_color(cx.theme().danger),
-                )
+                ),
+                DraftError::Source(message) => this.child(
+                    div().id("photo-parse-error").test_support().child(
+                        Alert::error("invalid-photo-source", message.clone())
+                            .icon(DesktopIcon::Bug)
+                            .title(self.text("prepare_failed_title")),
+                    ),
+                ),
             })
             .child(self.render_draft_fields(draft, cx))
             .children(self.render_draft_source(&draft.stage, cx));
@@ -813,6 +851,9 @@ impl PhotosView {
                         .to_string_lossy()
                         .into_owned(),
                 ))
+                .when(source.exif.details.focal_length.value == 0.0, |section| {
+                    section.child(self.focal_length_warning("zero_focal_length_upload_help"))
+                })
                 .child(Label::new(self.text("preview_heading")).id("preview-heading"))
                 .child(variants::table(
                     "prepared-variants",
@@ -1021,7 +1062,17 @@ impl PhotosView {
                 page.child(membership.collection_row(self.text("collections"), cx))
             }
         })
+        .when(detail.zero_focal_length, |page| {
+            page.child(self.focal_length_warning("zero_focal_length_help"))
+        })
         .child(self.render_measurements(detail, cx))
+    }
+
+    fn focal_length_warning(&self, help: &str) -> impl IntoElement + use<> {
+        div().id("focal-length-warning").test_support().child(
+            Alert::warning("zero-focal-length", self.text(help))
+                .title(self.text("zero_focal_length_title")),
+        )
     }
 
     fn render_measurements(&self, detail: &PhotoDetail, cx: &App) -> impl IntoElement {

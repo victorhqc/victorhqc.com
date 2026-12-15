@@ -89,6 +89,8 @@ pub enum CameraMaker {
     Konica,
     #[strum(serialize = "CANON")]
     Canon,
+    #[strum(serialize = "MAMIYA")]
+    Mamiya,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, EnumDisplay, sqlx::Type, Eq, PartialEq)]
@@ -103,6 +105,8 @@ pub enum LensMaker {
     Konica,
     #[strum(serialize = "CANON")]
     Canon,
+    #[strum(serialize = "MAMIYA")]
+    Mamiya,
     #[strum(serialize = "7Artisans")]
     SevenArtisans,
     #[strum(serialize = "Unknown")]

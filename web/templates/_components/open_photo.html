@@ -1,3 +1,5 @@
+{% import "_components/photo.html" as photo_details %}
+
 {# Used for Mobile View #}
 {% macro open_photo_no_info(data, min="Sm", max="Md") %}
 {% set style = "width: calc(100vw - 1.5rem);" %}
@@ -37,11 +39,7 @@
           <h3 class="open-photo__photo-values">
             <i class="italic">f</i>{{ exif.aperture }} {{ exif.shutterSpeed }}s ISO {{ exif.iso }}
           </h3>
-          {% if exif.focalLength.value !=  exif.focalLength.eq35Mm %}
-            <p>{{ exif.focalLength.value }}mm ({{ exif.focalLength.eq35Mm}}mm eq)</p>
-          {% else %}
-            <p>{{ exif.focalLength.value }}mm</p>
-          {% endif %}
+          {{ photo_details::focal_length(length=exif.focalLength) }}
           <br />
           <div class="open-photo__small-info">
             <p>{{ exif.cameraMaker }} {{ exif.cameraName }}</p>

@@ -4322,6 +4322,7 @@ async fn browse_the_catalog_offline(cx: &mut TestAppContext) {
             );
             assert_offline_detail_does_not_claim_verification(window);
             assert!(window.try_find("measurements-warning").is_some());
+            assert!(window.try_find("focal-length-warning").is_none());
         })
         .unwrap();
         return;
@@ -4375,14 +4376,18 @@ fn source_jpeg(dir: &Path, name: &str, dimensions: (u32, u32)) -> PathBuf {
 }
 
 fn fixture_exiftool(dir: &Path) {
+    fixture_exiftool_with_focal_length(dir, "23.0 mm", "23.0 mm (35 mm equivalent: 35.0 mm)");
+}
+
+fn fixture_exiftool_with_focal_length(dir: &Path, actual: &str, equivalent: &str) {
     let exiftool = dir.join("deps/exiftool");
     fs::create_dir_all(&exiftool).unwrap();
     fs::write(
         exiftool.join("exiftool"),
-        r#"print <<'JSON';
-[{"Model":"M11","Make":"LEICA","Aperture":2.8,"ShutterSpeed":"1/2000","ISO":800,"FocalLength":"23.0 mm","FocalLength35efl":"23.0 mm (35 mm equivalent: 35.0 mm)"}]
+        format!(r#"print <<'JSON';
+[{{"Model":"M11","Make":"LEICA","Aperture":2.8,"ShutterSpeed":"1/2000","ISO":800,"FocalLength":"{actual}","FocalLength35efl":"{equivalent}"}}]
 JSON
-"#,
+"#),
     )
     .unwrap();
 }
@@ -4692,6 +4697,112 @@ async fn check_replacement_before_transfer_when_another_landing_landscape_remain
             ("photo-1", "portrait.jpg", Orientation::Portrait),
             ("photo-2", "second.jpg", Orientation::Landscape),
         ]
+    );
+}
+
+#[gpui_kit::test]
+async fn show_parse_errors_before_upload_and_keep_the_draft_for_retry(cx: &mut TestAppContext) {
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let home = env::current_dir().unwrap();
+        let handle = open_photos(&db_url, cx).await;
+        click(handle, cx, "new-photo");
+        cx.update_window(handle, |_, window, cx| {
+            window.click("photo-upload-title", cx);
+            window.input("Blossoms", cx);
+        })
+        .unwrap();
+
+        for file in ["bad-exif.jpg", "corrupt.jpg"] {
+            drop_sources(handle, cx, vec![home.join(file)]);
+            cx.wait_for(handle, WAIT, |window, _| {
+                window.try_find("photo-parse-error").is_some()
+                    || window.try_find("photo-error").is_some()
+                    || window.try_find("transfer-photo").is_some()
+            })
+            .await;
+            cx.update_window(handle, |_, window, _| {
+                assert!(window.find("photo-parse-error").visible());
+                assert!(window.try_find("focal-length-warning").is_none());
+                assert!(window.try_find("transfer-photo").is_none());
+                assert!(window.find("choose-photo-source").visible());
+                assert_eq!(window.find("photo-upload-title").value(), Some("Blossoms"));
+            })
+            .unwrap();
+            fixture_exiftool(&home);
+        }
+
+        choose_source(handle, cx, home.join("corrected.jpg")).await;
+        cx.update_window(handle, |_, window, _| {
+            assert!(window.try_find("photo-parse-error").is_none());
+            assert!(window.find("transfer-photo").visible());
+            assert_eq!(window.find("photo-upload-title").value(), Some("Blossoms"));
+        })
+        .unwrap();
+        return;
+    }
+
+    let catalog = Catalog::new();
+    let home = catalog.dir.path();
+    fixture_exiftool_with_focal_length(home, "invalid", "35.0 mm");
+    source_jpeg(home, "bad-exif.jpg", (12, 8));
+    fs::write(home.join("corrupt.jpg"), b"invalid JPEG").unwrap();
+    source_jpeg(home, "corrected.jpg", (12, 8));
+    let requests = run_with_storage(
+        &catalog,
+        "show_parse_errors_before_upload_and_keep_the_draft_for_retry",
+        "new",
+        |_| None,
+    );
+    assert!(requests.is_empty());
+}
+
+#[gpui_kit::test]
+async fn warn_about_zero_focal_length_until_replaced(cx: &mut TestAppContext) {
+    if let Ok(db_url) = env::var("DESKTOP_TEST_PHOTO_CATALOG") {
+        let home = env::current_dir().unwrap();
+        let handle = open_photos(&db_url, cx).await;
+        for (action, file, warn) in [
+            ("new-photo", "new.jpg", true),
+            ("replace-photo", "corrected.jpg", false),
+        ] {
+            if warn {
+                fixture_exiftool_with_focal_length(&home, "0.0 mm", "0.0 mm");
+            } else {
+                fixture_exiftool(&home);
+            }
+            click(handle, cx, action);
+            choose_source(handle, cx, home.join(file)).await;
+            cx.update_window(handle, |_, window, cx| {
+                if warn {
+                    assert!(window.find("focal-length-warning").visible());
+                    window.click("photo-upload-title", cx);
+                    window.input("Blossoms", cx);
+                } else {
+                    assert!(window.try_find("focal-length-warning").is_none());
+                }
+                assert_ne!(window.find("transfer-photo").disabled(), Some(true));
+                window.click("transfer-photo", cx);
+            })
+            .unwrap();
+            wait_for(handle, cx, "replace-photo").await;
+            cx.update_window(handle, |_, window, _| {
+                assert_eq!(window.try_find("focal-length-warning").is_some(), warn);
+                assert!(window.try_find("measurements-warning").is_none());
+            })
+            .unwrap();
+        }
+        return;
+    }
+
+    let catalog = Catalog::new();
+    let home = catalog.dir.path();
+    source_jpeg(home, "new.jpg", (12, 8));
+    source_jpeg(home, "corrected.jpg", (12, 8));
+    run_with_storage(
+        &catalog,
+        "warn_about_zero_focal_length_until_replaced",
+        "new",
+        |_| None,
     );
 }
 

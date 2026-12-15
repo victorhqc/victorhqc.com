@@ -1,4 +1,8 @@
 use super::is_supported_source;
+use crate::models::exif_meta::{
+    PhotographyDetails,
+    from_exif::{PhotographyDetailsError, TryFromExifData},
+};
 use fuji::exif::{
     ExifData,
     json::{Error as JsonError, JsonValue},
@@ -12,7 +16,12 @@ use std::process::Command;
 #[cfg(target_os = "windows")]
 use winapi::um::winbase::CREATE_NO_WINDOW;
 
-pub fn read_metadata(img_path: &Path) -> Result<Vec<ExifData>, Error> {
+pub struct PhotoMetadata {
+    pub details: Box<PhotographyDetails>,
+    pub(crate) tags: Vec<ExifData>,
+}
+
+pub fn read_metadata(img_path: &Path) -> Result<PhotoMetadata, Error> {
     if !is_supported_source(img_path) {
         return Err(Error::Path {
             path: img_path.to_str().unwrap_or("NONE").to_string(),
@@ -39,7 +48,12 @@ pub fn read_metadata(img_path: &Path) -> Result<Vec<ExifData>, Error> {
         let records: Vec<serde_json::Value> =
             serde_json::from_slice(&output.stdout).context(DecodeSnafu)?;
         let value = JsonValue(records.into_iter().next().context(NoRecordSnafu)?);
-        value.try_into().context(JsonSnafu)
+        let tags: Vec<ExifData> = value.try_into().context(JsonSnafu)?;
+        let details = PhotographyDetails::try_from_exif(&tags).context(PhotographySnafu)?;
+        Ok(PhotoMetadata {
+            details: Box::new(details),
+            tags,
+        })
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -95,4 +109,7 @@ pub enum Error {
 
     #[snafu(display("Failed to parse EXIF metadata: {:?}", source))]
     Json { source: JsonError },
+
+    #[snafu(display("Could not find the photography details from EXIF: {source}"))]
+    Photography { source: PhotographyDetailsError },
 }

@@ -26,7 +26,12 @@ impl FromExifData for FocalLength {
         let value: f64 = value.parse::<f64>().ok()?;
         let eq_35mm: f64 = equivalent.parse::<f64>().ok()?;
 
-        let crop_factor = eq_35mm / value;
+        // EXIF uses zero for unknown lengths. The catalog reconstructs the equivalent by multiplication.
+        let (eq_35mm, crop_factor) = if value == 0.0 || eq_35mm == 0.0 {
+            (value, 1.0)
+        } else {
+            (eq_35mm, eq_35mm / value)
+        };
 
         Some(FocalLength {
             value,
@@ -55,6 +60,28 @@ mod tests {
                 crop_factor: 1.5217391304347827,
             })
         );
+    }
+
+    #[test]
+    fn zero_focal_lengths_use_a_neutral_crop_factor() {
+        for (actual, equivalent, expected) in [
+            ("0.0 mm", "0.0 mm", 0.0),
+            ("0.0 mm", "0.0 mm (35 mm equivalent: 35.0 mm)", 0.0),
+            ("23.0 mm", "23.0 mm (35 mm equivalent: 0.0 mm)", 23.0),
+        ] {
+            let exif = [
+                ExifData::new("FocalLength", actual),
+                ExifData::new("FocalLength35efl", equivalent),
+            ];
+            assert_eq!(
+                FocalLength::from_exif(&exif),
+                Some(FocalLength {
+                    value: expected,
+                    eq_35mm: expected,
+                    crop_factor: 1.0,
+                })
+            );
+        }
     }
 
     #[test]

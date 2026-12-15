@@ -8,8 +8,9 @@
   <div class="photo-description">
     <h1>{{ data.title }}</h1>
     <p>
-      Shot on {{ data.exifMeta.focalLength.eq35Mm}}mm {{
-      data.exifMeta.cameraMaker }} {{ data.exifMeta.cameraName }}
+      Shot on
+      {% if data.exifMeta.focalLength.eq35Mm > 0 %}{{ data.exifMeta.focalLength.eq35Mm }}mm{% endif %}
+      {{ data.exifMeta.cameraMaker }} {{ data.exifMeta.cameraName }}
     </p>
     <p>
       <i class="italic">f</i>{{ data.exifMeta.aperture }} {{
@@ -18,3 +19,9 @@
   </div>
 </div>
 {% endmacro photo %}
+
+{% macro focal_length(length) %}
+{% if length.value > 0 %}
+  <p>{{ length.value }}mm{% if length.value != length.eq35Mm %} ({{ length.eq35Mm }}mm eq){% endif %}</p>
+{% endif %}
+{% endmacro focal_length %}
