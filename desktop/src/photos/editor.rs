@@ -1,4 +1,4 @@
-use super::{Page, PhotoDetail, PhotosView};
+use super::{DetailMode, Page, PhotoDetail, PhotosView};
 use crate::{
     app::run_in_background,
     components::{DesktopIcon, TagInput, confirm_empty_homepage},
@@ -54,7 +54,7 @@ impl Changes {
 
 impl PhotoDetail {
     fn changes(&self, cx: &App) -> Option<Changes> {
-        let editor = self.editor.as_ref()?;
+        let editor = self.editor()?;
         let title = editor.title.read(cx).value();
         let title = (title.as_ref() != self.photo.title).then(|| title.to_string());
         let description = editor.description.read(cx).value();
@@ -93,7 +93,7 @@ impl PhotosView {
         );
         title.update(cx, |field, cx| field.focus(window, cx));
 
-        detail.editor = Some(PhotoEditor {
+        detail.mode = DetailMode::Editing(PhotoEditor {
             title,
             description,
             tags,
@@ -103,19 +103,14 @@ impl PhotosView {
         cx.notify();
     }
 
-    fn editor(&self) -> Option<&PhotoEditor> {
-        match &self.page {
-            Page::Detail(Ok(detail)) => detail.editor.as_ref(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn editing(&self) -> bool {
-        self.editor().is_some()
+        matches!(&self.page, Page::Detail(Ok(detail)) if detail.editor().is_some())
     }
 
     pub(crate) fn saving(&self) -> bool {
-        self.editor().is_some_and(|editor| editor.saving)
+        matches!(&self.page, Page::Detail(Ok(detail)) if matches!(detail.mode,
+            DetailMode::Deleting | DetailMode::Editing(PhotoEditor { saving: true, .. })
+        ))
     }
 
     pub(crate) fn has_unsaved_changes(&self, cx: &App) -> bool {
@@ -127,19 +122,20 @@ impl PhotosView {
 
     pub(crate) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
         if let Page::Detail(Ok(detail)) = &mut self.page
-            && detail.editor.as_ref().is_some_and(|editor| !editor.saving)
+            && detail.editor().is_some_and(|editor| !editor.saving)
         {
-            detail.editor = None;
+            detail.mode = DetailMode::ReadOnly;
             cx.notify();
         }
     }
 
     fn resume_edit(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         if let Page::Detail(Ok(detail)) = &mut self.page
-            && let Some(editor) = &mut detail.editor
+            && let DetailMode::Editing(editor) = &mut detail.mode
         {
             editor.saving = false;
             editor.error = error;
+
             cx.notify();
         }
     }
@@ -148,12 +144,15 @@ impl PhotosView {
         if self.saving() {
             return;
         }
+
         let Page::Detail(Ok(detail)) = &self.page else {
             return;
         };
+
         let Some(changes) = detail.changes(cx) else {
             return self.cancel_edit(cx);
         };
+
         self.submit_photo(changes, false, window, cx);
     }
 
@@ -167,18 +166,23 @@ impl PhotosView {
         let Page::Detail(Ok(detail)) = &mut self.page else {
             return;
         };
-        let Some(editor) = &mut detail.editor else {
+
+        let DetailMode::Editing(editor) = &mut detail.mode else {
             return;
         };
+
         let id = detail.photo.id.clone();
         editor.saving = true;
         editor.error = None;
+
         cx.notify();
+
         let url = self.db_url.clone();
         let save = run_in_background(cx, async move {
             let result = changes.save(&url, &id, confirmed).await;
             (id, changes, result)
         });
+
         cx.spawn_in(window, async move |view, cx| {
             let (id, changes, result) = save.await;
             let _ = view.update_in(cx, |view, window, cx| match result {

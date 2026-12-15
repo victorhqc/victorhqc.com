@@ -254,6 +254,11 @@ directly with your own environment or `.env`.
    **Cancel** discards the draft.
 7. Run `collection list` with the CLI to read the same catalog.
 
+To remove a collection, right-click its row or open its **…** menu and choose
+**Delete**. Choose another landing collection first if necessary. Removing a
+collection reserves its URL permanently and keeps all photos and tags. Photos
+with no remaining collection appear under **Uncategorized**.
+
 Collection edits do not use S3. The app does not publish the catalog.
 
 The app uses the first supported macOS language preference: English or Spanish
@@ -263,7 +268,7 @@ translations are in `desktop/locales/collections.yml`.
 Run the macOS collection tests from the repository root. The integration tests
 use a temporary SQLite catalog and the separately built CLI binary.
 
-The create, rename and drag tests run the app with a temporary home directory
+The create, rename, drag and deletion tests run the app with a temporary home directory
 and no AWS environment variables. They use `/usr/bin/cc` to build a guard that
 blocks IP sockets and subprocess launches. The tests fail on an attempt even
 if both clients show the expected order.
@@ -310,6 +315,15 @@ and expected JPEG and WebP variants. Hover over the short ID to see the full
 UUID or click it to copy the full value. **Not in any collection** appears on
 the card and detail when none of the photo's active tags matches a collection's
 source tag, even if the photo has other tags.
+
+To archive a photo, open its details and choose **… → Archive**.
+Confirm the photo title and, if prompted, the loss of the last landscape photo
+on the homepage. The app returns to the same layout and search. Archiving removes
+the photo from all collections but keeps the stored images intact. After
+publication, old photo links open Photography.
+
+For either menu, press **Tab** to focus **…**, **Enter** to open it,
+then use the arrow keys and **Enter** to choose an action.
 
 **Not recorded** means the catalog
 has no measurements for that variant. To record them, choose **Replace photo**

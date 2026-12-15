@@ -737,15 +737,16 @@ fn toggle_the_sidebar_without_leaving_the_current_view_renders_the_supplied_icon
 }
 
 #[test]
-fn collection_context_menu_renders_the_supplied_icons_and_divider() {
+fn delete_only_from_the_appropriate_menu_collection_icons_and_divider() {
     let catalog = Catalog::new();
     let recorder = SceneRecorder::default();
     let mut cx = recorder.app();
-    let [pencil, house] = recorder.reference_icons(
+    let [pencil, house, trash] = recorder.reference_icons(
         &mut cx,
         [
             ("pencil.svg", include_bytes!("../assets/icons/pencil.svg")),
             ("house.svg", include_bytes!("../assets/icons/house.svg")),
+            ("trash.svg", include_bytes!("../assets/icons/trash.svg")),
         ],
     );
     let handle = open_recorded_catalog(&catalog.db_url, &mut cx);
@@ -756,17 +757,24 @@ fn collection_context_menu_renders_the_supplied_icons_and_divider() {
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        for (label, expected) in [("Edit", pencil), ("Set as landing collection", house)] {
-            let item = window.within("popup-menu").find_by_label(label);
+        for (index, label, expected) in [
+            (0usize, "Set as landing collection", house),
+            (2, "Edit", pencil),
+            (4, "Delete", trash),
+        ] {
+            let item = window.within("popup-menu").find(index);
+            assert_eq!(item.label(), Some(label));
             assert_eq!(
                 recorder.painted_svg_path(window, item.bounds()),
                 recorder.svg_path(expected),
                 "{label}"
             );
         }
-        let divider = window.within("popup-menu").find(1usize);
-        assert_eq!(divider.label(), None);
-        assert!(divider.visible());
+        for index in [1usize, 3] {
+            let divider = window.within("popup-menu").find(index);
+            assert_eq!(divider.label(), None);
+            assert!(divider.visible());
+        }
     })
     .unwrap();
 }
@@ -1275,6 +1283,204 @@ async fn find_a_photo_by_any_supported_field_offline_no_results(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+async fn delete_only_from_the_appropriate_menu_photo_keyboard_access(cx: &mut TestAppContext) {
+    let catalog = Catalog::new();
+    catalog.seed_legacy_photo();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "photo-1").await;
+    cx.update_window(handle, |_, window, cx| {
+        for _ in 0..12 {
+            window.press("tab", cx);
+            if window.find("photo-actions").focused() == Some(true) {
+                break;
+            }
+        }
+        assert_eq!(window.find("photo-actions").focused(), Some(true));
+        window.press("enter", cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+}
+
+#[gpui_kit::test]
+async fn protect_the_homepage_when_deleting_the_last_landscape(cx: &mut TestAppContext) {
+    let catalog = catalog_with_landing_landscape();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    open_photo(handle, cx, "photo-1").await;
+    let prompts = cx.clone();
+    for answer in ["Cancel", "Continue"] {
+        choose_archive_photo(handle, cx, "Archive");
+        cx.simulate_prompt_answer("Archive");
+        cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+            assert!(
+                window.try_find("photo-error").is_none(),
+                "expected homepage warning"
+            );
+            prompts.has_pending_prompt()
+        })
+        .await;
+        assert_eq!(
+            cx.pending_prompt().unwrap().0,
+            "The homepage will have no landscape photos."
+        );
+        assert_eq!(
+            public_collection_titles(&catalog.db_url, "photo-1"),
+            ["Portfolio"]
+        );
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        if answer == "Cancel" {
+            wait_for(handle, cx, "photo-actions").await;
+            cx.update_window(handle, |_, window, _| {
+                assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+                assert_ne!(window.find("back-to-photos").disabled(), Some(true));
+            })
+            .unwrap();
+            assert_eq!(
+                public_collection_titles(&catalog.db_url, "photo-1"),
+                ["Portfolio"]
+            );
+        }
+    }
+    wait_for(handle, cx, "new-photo").await;
+    assert!(public_collection_titles(&catalog.db_url, "photo-1").is_empty());
+    assert_eq!(catalog.only_photo().1, "An older photo");
+}
+
+#[gpui_kit::test]
+async fn cancel_or_recover_from_failure_when_deleting_a_photo(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    catalog.seed(
+        "CREATE TRIGGER block_deletion BEFORE UPDATE OF deleted ON photos
+         BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    );
+    let mut version = catalog.observe_data_version();
+    let before = version();
+    let handle = open_photos_in(&catalog.db_url, "es-MX", cx).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("by-collection", cx);
+        window.press("cmd-f", cx);
+        window.input("trvl", cx);
+    })
+    .unwrap();
+    open_photo(handle, cx, "photo-1").await;
+    for answer in ["Cancelar", "Archivar"] {
+        choose_archive_photo(handle, cx, "Archivar");
+        let (message, detail) = cx.pending_prompt().expect("photo confirmation");
+        assert_eq!(message, "¿Archivar la foto «An older photo»?");
+        assert_eq!(
+            detail,
+            "La foto dejará de aparecer en el catálogo y en todas las colecciones. \
+             Al publicar, los enlaces anteriores a la foto abrirán Fotografía."
+        );
+        cx.simulate_prompt_answer(answer);
+        cx.run_until_parked();
+        if answer == "Archivar" {
+            cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+                window.try_find("photo-actions").is_some()
+            })
+            .await;
+        }
+        cx.update_window(handle, |_, window, _| {
+            assert_eq!(window.find("photo-id").value(), Some("photo-1"));
+            let error = window.try_find("photo-error");
+            if answer == "Archivar" {
+                assert_eq!(
+                    error.as_ref().and_then(|e| e.value()),
+                    Some("No se pudo archivar la foto. Inténtalo de nuevo.")
+                );
+            } else {
+                assert!(error.is_none());
+            }
+        })
+        .unwrap();
+        assert_eq!(version(), before);
+    }
+    catalog.seed("DROP TRIGGER block_deletion");
+    choose_archive_photo(handle, cx, "Archivar");
+    cx.simulate_prompt_answer("Archivar");
+    cx.run_until_parked();
+    wait_for(handle, cx, "photo-search").await;
+    cx.update_window(handle, |_, window, _| {
+        assert_eq!(window.find("photo-search").value(), Some("trvl"));
+        assert!(window.try_find("photo-photo-1").is_none());
+        assert!(window.find("toggle-group-street").visible());
+    })
+    .unwrap();
+}
+
+fn choose_archive_photo(handle: AnyWindowHandle, cx: &mut TestAppContext, label: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.click("photo-actions", cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(0usize).label(), Some(label));
+        menu.click(0usize, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn delete_a_photo_from_details_updates_every_filtered_group(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(1032.), px(1300.)));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("by-collection", cx);
+        window.press("cmd-f", cx);
+        window.input("trvl", cx);
+        assert_eq!(window.find_all("photo-tagged").len(), 2);
+        window.within("group-film-row-0").click("photo-tagged", cx);
+    })
+    .unwrap();
+    wait_for(handle, cx, "photo-actions").await;
+    cx.update_window(handle, |_, window, cx| {
+        window.click("photo-actions", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    let (message, detail) = cx.pending_prompt().expect("photo confirmation");
+    assert_eq!(message, "Archive the photo “Tagged photo”?");
+    assert_eq!(
+        detail,
+        "Archiving removes the photo from the catalog and all collections. \
+         After publication, old photo links will open Photography."
+    );
+    cx.simulate_prompt_answer("Archive");
+    cx.wait_for(handle, Duration::from_secs(5), |window, _| {
+        window.try_find("photo-search").is_some()
+    })
+    .await;
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("photo-search").value(), Some("trvl"));
+        assert_eq!(
+            window.within("group-street").find("section-count").value(),
+            Some("1")
+        );
+        assert!(window.try_find("toggle-group-film").is_none());
+        assert!(window.try_find("photo-tagged").is_none());
+        assert!(window.find("photo-photo-1").visible());
+        assert!(window.try_find("photo-untagged").is_none());
+        window.press("escape", cx);
+        window.click("all-photos", cx);
+        assert_eq!(window.find_all("photo-card-title").len(), 2);
+        assert!(window.try_find("photo-tagged").is_none());
+    })
+    .unwrap();
+    assert!(public_collection_titles(&catalog.db_url, "tagged").is_empty());
+    let reopened = open_photos(&catalog.db_url, cx).await;
+    cx.update_window(reopened, |_, window, _| {
+        assert!(window.try_find("photo-tagged").is_none());
+        assert!(window.find("photo-untagged").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 async fn filter_without_changing_the_layout(cx: &mut TestAppContext) {
     let catalog = catalog_with_photo_sections();
     let handle = open_photos(&catalog.db_url, cx).await;
@@ -1321,15 +1527,28 @@ async fn filter_without_changing_the_layout(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn return_to_results(cx: &mut TestAppContext) {
-    check_return_to_results(cx, false).await;
+    check_return_to_results(cx, DetailAction::View).await;
 }
 
 #[gpui_kit::test]
 async fn save_and_refresh_the_catalog_preserves_scroll_in_filtered_groups(cx: &mut TestAppContext) {
-    check_return_to_results(cx, true).await;
+    check_return_to_results(cx, DetailAction::SaveEdit).await;
 }
 
-async fn check_return_to_results(cx: &mut TestAppContext, edit: bool) {
+#[gpui_kit::test]
+async fn cancel_or_recover_from_failure_preserves_browsing_context_after_canceling_archive(
+    cx: &mut TestAppContext,
+) {
+    check_return_to_results(cx, DetailAction::CancelArchive).await;
+}
+
+enum DetailAction {
+    View,
+    SaveEdit,
+    CancelArchive,
+}
+
+async fn check_return_to_results(cx: &mut TestAppContext, action: DetailAction) {
     let catalog = Catalog::new();
     catalog.seed_photo_grid();
     catalog.seed("UPDATE photos SET title = 'Other' WHERE id = '8'");
@@ -1357,15 +1576,36 @@ async fn check_return_to_results(cx: &mut TestAppContext, edit: bool) {
         })
         .unwrap();
     open_photo(handle, cx, "9").await;
-    if edit {
-        cx.update_window(handle, |_, window, cx| {
-            window.click("edit-photo", cx);
-            window.press("cmd-a", cx);
-            window.input("Photo nine", cx);
-            window.press("cmd-s", cx);
-        })
-        .unwrap();
-        wait_for_saved_photo(handle, cx).await;
+    match action {
+        DetailAction::View => {}
+        DetailAction::SaveEdit => {
+            cx.update_window(handle, |_, window, cx| {
+                window.click("edit-photo", cx);
+                window.press("cmd-a", cx);
+                window.input("Photo nine", cx);
+                window.press("cmd-s", cx);
+            })
+            .unwrap();
+            wait_for_saved_photo(handle, cx).await;
+        }
+        DetailAction::CancelArchive => {
+            let mut version = catalog.observe_data_version();
+            let before = version();
+            choose_archive_photo(handle, cx, "Archive");
+            assert_eq!(
+                cx.pending_prompt().unwrap().0,
+                "Archive the photo “Photo 9”?"
+            );
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+            assert_eq!(version(), before);
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                assert_eq!(window.find("photo-id").value(), Some("9"));
+                assert!(window.find("photo-actions").visible());
+            })
+            .unwrap();
+        }
     }
     cx.update_window(handle, |_, window, cx| {
         assert!(window.try_find("photo-search").is_none());
@@ -1374,8 +1614,12 @@ async fn check_return_to_results(cx: &mut TestAppContext, edit: bool) {
         window.click("back-to-photos", cx);
         assert_eq!(window.find("photo-search").value(), Some("pht"));
         assert_eq!(window.find("by-collection").checked(), Some(true));
-        assert_eq!(window.find("photo-9").bounds().top(), top);
-        if edit {
+        assert_eq!(
+            window.try_find("photo-9").map(|card| card.bounds().top()),
+            Some(top),
+            "Back should restore the selected card's scroll position"
+        );
+        if matches!(action, DetailAction::SaveEdit) {
             assert_eq!(
                 window.within("photo-9").find("photo-card-title").value(),
                 Some("Photo nine")
@@ -1655,6 +1899,44 @@ fn assert_other_sections_unchanged(window: &mut Window) {
     }
 }
 
+fn assert_no_delete_on_right_click(
+    handle: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    scope: &'static str,
+    target: &'static str,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.within(scope).right_click(target, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for action in ["Archive", "Delete"] {
+            assert!(
+                window.try_find_by_label(action).is_none(),
+                "{scope} offers {action}"
+            );
+        }
+        assert!(window.try_find("photo-actions").is_none());
+    })
+    .unwrap();
+    assert!(!cx.has_pending_prompt(), "{scope} opened a confirmation");
+}
+
+#[gpui_kit::test]
+async fn delete_only_from_the_appropriate_menu_excludes_the_photo_grid(cx: &mut TestAppContext) {
+    let catalog = catalog_with_photo_sections();
+    let handle = open_photos(&catalog.db_url, cx).await;
+    cx.simulate_window_resize(handle, size(px(1032.), px(1300.)));
+    assert_no_delete_on_right_click(handle, cx, "all-row-0", "photo-tagged");
+    click(handle, cx, "by-collection");
+    assert_no_delete_on_right_click(handle, cx, "group-street-row-0", "photo-tagged");
+    for section in ["group-street", "group-film", "uncategorized"] {
+        assert_no_delete_on_right_click(handle, cx, section, "section-title");
+    }
+}
+
 #[gpui_kit::test]
 async fn only_the_collection_list_exposes_the_editor(cx: &mut TestAppContext) {
     let catalog = catalog_with_photo_sections();
@@ -1889,6 +2171,40 @@ async fn recognize_an_uncategorized_photo_when_a_source_tag_returns(cx: &mut Tes
                 .is_none()
         );
         assert_photo_tags(window, "tagged", &["film", "travel"]);
+    })
+    .unwrap();
+}
+
+#[test]
+fn delete_only_from_the_appropriate_menu_photo_detail_overflow() {
+    let catalog = catalog_with_photo_sections();
+    let recorder = SceneRecorder::default();
+    let mut cx = recorder.app();
+    let [archive] = recorder.reference_icons(
+        &mut cx,
+        [("archive.svg", include_bytes!("../assets/icons/archive.svg"))],
+    );
+    let handle = open_recorded_photos(&catalog.db_url, &mut cx);
+    click(handle, &mut cx, "photo-photo-1");
+    wait_for_recorded(&mut cx, handle, "photo detail", |window| {
+        window.try_find("edit-photo").is_some()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.try_find_by_label("Archive").is_none());
+        assert!(window.try_find("photo-actions").is_some());
+        assert_eq!(window.find("photo-actions").label(), Some("More actions"));
+        window.click("photo-actions", cx);
+        let item = window.within("popup-menu").find(0usize);
+        assert_eq!(item.label(), Some("Archive"));
+        assert!(window.try_find_by_label("Delete").is_none());
+        assert_eq!(
+            recorder.painted_svg_path(window, item.bounds()),
+            recorder.svg_path(archive)
+        );
+        window.press("escape", cx);
+        window.click("edit-photo", cx);
+        window.input("Unsaved title", cx);
+        assert!(window.try_find("photo-actions").is_none());
     })
     .unwrap();
 }

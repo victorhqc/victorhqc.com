@@ -59,12 +59,27 @@ back_to_photos:
 copy_photo_id:
   en: Copy photo ID
   es-MX: Copiar ID de la foto
+photo_actions:
+  en: More actions
+  es-MX: Más acciones
+archive:
+  en: Archive
+  es-MX: Archivar
+archive_photo:
+  en: "Archive the photo “%{title}”?"
+  es-MX: "¿Archivar la foto «%{title}»?"
+archive_photo_links:
+  en: Archiving removes the photo from the catalog and all collections. After publication, old photo links will open Photography.
+  es-MX: La foto dejará de aparecer en el catálogo y en todas las colecciones. Al publicar, los enlaces anteriores a la foto abrirán Fotografía.
 photo_description:
   en: Description (optional)
   es-MX: Descripción (opcional)
 photo_save_failed:
   en: Could not save the photo. Try again.
   es-MX: No se pudo guardar la foto. Inténtalo de nuevo.
+archive_photo_failed:
+  en: Could not archive the photo. Try again.
+  es-MX: No se pudo archivar la foto. Inténtalo de nuevo.
 discard_photo_changes:
   en: Discard unsaved photo changes?
   es-MX: ¿Descartar los cambios sin guardar de la foto?

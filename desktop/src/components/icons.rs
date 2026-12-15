@@ -1,6 +1,7 @@
 use gpui_kit::component::Icon;
 
 pub(crate) enum DesktopIcon {
+    Archive,
     ArrowLeft,
     Copy,
     House,
@@ -15,11 +16,13 @@ pub(crate) enum DesktopIcon {
     LayoutGrid,
     Save,
     Search,
+    Trash,
 }
 
 impl DesktopIcon {
     fn svg(&self) -> &'static [u8] {
         match self {
+            DesktopIcon::Archive => include_bytes!("../../assets/icons/archive.svg"),
             DesktopIcon::ArrowLeft => include_bytes!("../../assets/icons/arrow-left.svg"),
             DesktopIcon::Copy => include_bytes!("../../assets/icons/copy.svg"),
             DesktopIcon::House => include_bytes!("../../assets/icons/house.svg"),
@@ -36,6 +39,7 @@ impl DesktopIcon {
             DesktopIcon::LayoutGrid => include_bytes!("../../assets/icons/layout-grid.svg"),
             DesktopIcon::Save => include_bytes!("../../assets/icons/save.svg"),
             DesktopIcon::Search => include_bytes!("../../assets/icons/search.svg"),
+            DesktopIcon::Trash => include_bytes!("../../assets/icons/trash.svg"),
         }
     }
 }
@@ -55,6 +59,7 @@ mod tests {
     fn supplied_icons_rasterize_as_distinct_visible_shapes(cx: &mut TestAppContext) {
         let renderer = cx.update(|cx| cx.svg_renderer());
         let icons = [
+            DesktopIcon::Archive,
             DesktopIcon::ArrowLeft,
             DesktopIcon::Copy,
             DesktopIcon::House,
@@ -69,6 +74,7 @@ mod tests {
             DesktopIcon::LayoutGrid,
             DesktopIcon::Save,
             DesktopIcon::Search,
+            DesktopIcon::Trash,
         ]
         .map(|icon| {
             let image = renderer.render_single_frame(icon.svg(), 1.).unwrap();
