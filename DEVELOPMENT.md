@@ -223,6 +223,33 @@ but it does not undo objects that S3 already accepted.
 
 ## Desktop app (macOS)
 
+### Build victorhqc.com for Finder
+
+From the repository root, apply the [catalog migrations](#database) for your
+target and build the app with Rust and Xcode 26 or later. The build uses
+Xcode's asset compiler for the Icon Composer file in `desktop/macos`.
+
+```sh
+./scripts/unix/bundle.desktop.sh
+open "target/release/victorhqc.com.app"
+```
+
+The default app uses the development catalog and bucket. To keep the app
+after `cargo clean`, drag it into your Applications folder. Quit it and
+replace that copy after rebuilding.
+
+For the **live bucket** and local production catalog, run
+`./scripts/unix/bundle.desktop.sh prod`. This builds a separate
+`victorhqc.com (Prod).app` with its own bundle identifier.
+
+Both builds use the release profile and an ad hoc signature for local use.
+Finder and `open` supply the checkout path, database URL, AWS profile name,
+region and bucket from the app's metadata. The database, credentials and
+ExifTool stay outside the app. Keep this checkout in place, run
+`./scripts/unix/exiftool.sh` if you need to install ExifTool for imports,
+and rebuild if you move the checkout. See [S3 credentials](#s3-credentials)
+for AWS setup.
+
 ### Manage local collections on macOS
 
 From the repository root, choose the catalog and S3 target together. Apply the

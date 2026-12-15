@@ -1,0 +1,13 @@
+{
+    "fill" : { "solid" : "srgb:1.00000,1.00000,1.00000,1.00000" },
+    "groups" : [{
+        "layers" : [{
+            "image-name": "Print.png",
+            "name": "Print",
+            "glass": false
+        }],
+        "shadow" : { "kind" : "neutral", "opacity" : 0 },
+        "specular": false
+    }],
+    "supported-platforms" : { "squares" : "shared" }
+}

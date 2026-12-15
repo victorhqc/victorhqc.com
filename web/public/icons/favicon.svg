@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="-32 -32 64 64">
+  <style>
+    svg { fill: #101010 }
+    @media (prefers-color-scheme: dark) { svg { fill: #fafafa } }
+  </style>
+  <path id="leaf" d="M-8 2Q-12 -8 -8.5 -14L-9 -16L-7.5 -16Q-5 -21 -1 -24L-1.5 -25.5L.5 -25L6 -30C0 -21 4 -19 -2 -13Q-9 -5 -8 2Z"/>
+  <use href="#leaf" transform="rotate(51.43)"/>
+  <use href="#leaf" transform="rotate(102.86)"/>
+  <use href="#leaf" transform="rotate(154.29)"/>
+  <use href="#leaf" transform="rotate(205.71)"/>
+  <use href="#leaf" transform="rotate(257.14)"/>
+  <use href="#leaf" transform="rotate(308.57)"/>
+</svg>

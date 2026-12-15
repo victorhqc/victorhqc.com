@@ -4,6 +4,9 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width" />
     <title>victorhqc.com - {% block title %}{% endblock title %}</title>
+    <link rel="icon" type="image/png" sizes="32x32" href="{{ '/public/icons/favicon.png' | versioned }}">
+    <link rel="icon" type="image/svg+xml" sizes="any" href="{{ '/public/icons/favicon.svg' | versioned }}">
+    <link rel="apple-touch-icon" sizes="180x180" href="{{ '/public/icons/apple-touch-icon.png' | versioned }}">
     {# Things that can appear in the HEAD regardless of the environment #}
     {% block head %}{% endblock %}
     {# Things that can appear in the HEAD only in production #}

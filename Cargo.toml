@@ -4,6 +4,9 @@ resolver = "2"
 
 members = ["api", "core", "cli", "desktop", "web"]
 
+[workspace.package]
+version = "1.4.1"
+
 [workspace.dependencies]
 
 #
