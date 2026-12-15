@@ -60,13 +60,17 @@ jobs:
                     --features sqlite \
                     --locked
 
-            - name: Update versions
+            - name: Update workspace version
+              env:
+                  VERSION: ${{ inputs.version }}
               run: |
-                  # Update version in each Cargo.toml
-                  sed -i "s/^version = \".*\"/version = \"${{ github.event.inputs.version }}\"/" api/Cargo.toml
-                  sed -i "s/^version = \".*\"/version = \"${{ github.event.inputs.version }}\"/" core/Cargo.toml
-                  sed -i "s/^version = \".*\"/version = \"${{ github.event.inputs.version }}\"/" cli/Cargo.toml
-                  sed -i "s/^version = \".*\"/version = \"${{ github.event.inputs.version }}\"/" web/Cargo.toml
+                  if [[ ! "$VERSION" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
+                      echo "Expected a version without a v prefix"
+                      exit 1
+                  fi
+                  sed -i "/^\[workspace\.package\]/,/^\[/s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
+                  cargo metadata --no-deps --format-version 1 |
+                      jq -e --arg version "$VERSION" 'all(.packages[]; .version == $version)'
 
             - name: Build
               run: cargo build --workspace --target x86_64-unknown-linux-musl
