@@ -12,6 +12,7 @@ use core_victorhqc_com::{
     photo::prepare_photo,
     sqlx::{self, Connection, SqliteConnection, SqlitePool, sqlite::SqliteConnectOptions},
 };
+use desktop_victorhqc_com::{DEFAULT_WINDOW_SIZE, catalog_view, enable_preferences, init};
 use gpui_apple::AppleTextSystem;
 use gpui_kit::{
     AnyWindowHandle, AppContext, AtlasTile, ClipboardItem, HeadlessAppContext, Pixels, Role,
@@ -532,10 +533,10 @@ async fn new_photo_fields_and_actions_share_one_column(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn open_in_the_current_appearance(cx: &mut TestAppContext) {
     let catalog = Catalog::new();
-    cx.update(desktop::init);
+    cx.update(init);
     cx.open_window(size(px(820.), px(620.)), |window, cx| {
         appearance::set_opposite_theme(window, cx);
-        let view = desktop::catalog_view(catalog.db_url, "en", window, cx);
+        let view = catalog_view(catalog.db_url, "en", window, cx);
         assert_eq!(cx.theme().mode, ThemeMode::from(window.appearance()));
         Root::new(view, window, cx)
     });
@@ -707,7 +708,7 @@ fn toggle_the_sidebar_without_leaving_the_current_view_renders_the_supplied_icon
 
     let catalog_window = cx
         .open_window(size(px(820.), px(620.)), |window, cx| {
-            let view = desktop::catalog_view(catalog.db_url.clone(), "en", window, cx);
+            let view = catalog_view(catalog.db_url.clone(), "en", window, cx);
             cx.new(|cx| Root::new(view, window, cx))
         })
         .unwrap();
@@ -785,7 +786,7 @@ fn open_recorded_catalog(db_url: &str, cx: &mut HeadlessAppContext) -> AnyWindow
     }
     let handle = cx
         .open_window(size(px(820.), px(620.)), |window, cx| {
-            let view = desktop::catalog_view(db_url.to_owned(), "en", window, cx);
+            let view = catalog_view(db_url.to_owned(), "en", window, cx);
             cx.new(|cx| Root::new(view, window, cx))
         })
         .unwrap()
@@ -2019,7 +2020,7 @@ async fn restore_the_selected_mode(cx: &mut TestAppContext) {
         }
         return;
     };
-    cx.update(desktop::enable_preferences);
+    cx.update(enable_preferences);
     let handle = open_photos_in(&url, "es-MX", cx).await;
     let check = |window: &Window, grouped| {
         assert_eq!(window.find("all-photos").label(), Some("Todas las fotos"));
@@ -4246,10 +4247,10 @@ async fn open_catalog(
     locale: &'static str,
     cx: &mut TestAppContext,
 ) -> AnyWindowHandle {
-    cx.update(desktop::init);
+    cx.update(init);
     let handle = cx
-        .open_window(desktop::DEFAULT_WINDOW_SIZE, |window, cx| {
-            let view = desktop::catalog_view(db_url.to_owned(), locale, window, cx);
+        .open_window(DEFAULT_WINDOW_SIZE, |window, cx| {
+            let view = catalog_view(db_url.to_owned(), locale, window, cx);
             Root::new(view, window, cx)
         })
         .into();
