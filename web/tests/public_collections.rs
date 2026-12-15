@@ -455,6 +455,22 @@ async fn open_a_described_photo_as_text() {
 
 #[actix_web::test]
 #[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn show_mamiya_camera_and_lens_on_photo_details() {
+    let site = Site::start(
+        "UPDATE exif_metas SET camera_maker = 'MAMIYA', camera_name = 'RB67',
+         lens_maker = 'MAMIYA', lens_name = 'Sekor' WHERE photo_id = 'street-middle';",
+    )
+    .await;
+    for agent in ["Mozilla/5.0", MOBILE] {
+        let page = site.page_with_agent(OLD_LINK, agent).await;
+        let text = page.html.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("MAMIYA RB67"));
+        assert!(text.contains("MAMIYA Sekor"));
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
 async fn omit_unknown_focal_lengths_without_hiding_camera_details() {
     let site = Site::start(
         "UPDATE exif_metas SET focal_length = 0, crop_factor = 1 WHERE photo_id != 'street-middle';",

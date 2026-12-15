@@ -15,6 +15,7 @@ pub enum CameraMaker {
     Leica,
     Konica,
     Canon,
+    Mamiya,
 }
 
 #[derive(Clone, Copy, Debug, Enum, Eq, PartialEq)]
@@ -24,6 +25,7 @@ pub enum LensMaker {
     Cosina,
     Konica,
     Canon,
+    Mamiya,
     SevenArtisans,
     Unknown,
 }
@@ -35,6 +37,7 @@ impl From<CoreCameraMaker> for CameraMaker {
             CoreCameraMaker::Leica => Self::Leica,
             CoreCameraMaker::Konica => Self::Konica,
             CoreCameraMaker::Canon => Self::Canon,
+            CoreCameraMaker::Mamiya => Self::Mamiya,
         }
     }
 }
@@ -47,6 +50,7 @@ impl From<CoreLensMaker> for LensMaker {
             CoreLensMaker::Cosina => Self::Cosina,
             CoreLensMaker::Konica => Self::Konica,
             CoreLensMaker::Canon => Self::Canon,
+            CoreLensMaker::Mamiya => Self::Mamiya,
             CoreLensMaker::SevenArtisans => Self::SevenArtisans,
             CoreLensMaker::Unknown => Self::Unknown,
         }

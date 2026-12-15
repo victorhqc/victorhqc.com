@@ -10,6 +10,7 @@ impl FromStr for CameraMaker {
             "leica" => Ok(Self::Leica),
             "konica" => Ok(Self::Konica),
             "canon" => Ok(Self::Canon),
+            "mamiya" => Ok(Self::Mamiya),
             _ => Err(Error::NotValid {
                 name: s.to_string(),
             }),
@@ -26,6 +27,7 @@ impl FromStr for LensMaker {
             "cosina" => Ok(Self::Cosina),
             "konica" => Ok(Self::Konica),
             "canon" => Ok(Self::Canon),
+            "mamiya" => Ok(Self::Mamiya),
             "7artisans" => Ok(Self::SevenArtisans),
             "unknown" => Ok(Self::Unknown),
             _ => Err(Error::NotValid {

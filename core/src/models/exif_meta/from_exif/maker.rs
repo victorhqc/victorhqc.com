@@ -74,6 +74,16 @@ mod tests {
     }
 
     #[test]
+    fn it_parses_mamiya_camera_and_lens_makers() {
+        let exif = [
+            ExifData::new("Make", "Mamiya"),
+            ExifData::new("LensMake", "mamiya"),
+        ];
+        assert_eq!(CameraMaker::from_exif(&exif).unwrap().to_string(), "MAMIYA");
+        assert_eq!(LensMaker::from_exif(&exif).unwrap().to_string(), "MAMIYA");
+    }
+
+    #[test]
     fn it_does_not_parse_when_not_found() {
         let exif: Vec<ExifData> = vec![ExifData::new("Foo", "FUJIFILM")];
         assert_eq!(CameraMaker::from_exif(&exif), None);

@@ -3,6 +3,7 @@ enum CameraMaker {
 	LEICA
 	KONICA
 	CANON
+	MAMIYA
 }
 
 type Collection {
@@ -117,6 +118,7 @@ enum LensMaker {
 	COSINA
 	KONICA
 	CANON
+	MAMIYA
 	SEVEN_ARTISANS
 	UNKNOWN
 }
