@@ -106,11 +106,11 @@ async fn main() -> Result<(), Error> {
 
     info!("Booting Web in port {}", port);
 
-    let static_path = format!("./{}static", root);
-    info!("Serving static files from {}", static_path);
+    let static_path = PathBuf::from(&root).join("static");
+    info!("Serving static files from {}", static_path.display());
 
-    let scripts_path = format!("./{}public", root);
-    info!("Serving public files from {}", scripts_path);
+    let public_path = PathBuf::from(&root).join("public");
+    info!("Serving public files from {}", public_path.display());
 
     let (tx, rx) = mpsc::channel::<(Session, Visit)>(100);
 
@@ -133,7 +133,7 @@ async fn main() -> Result<(), Error> {
                     .use_last_modified(true),
             )
             .service(
-                fs::Files::new("/public", &scripts_path)
+                fs::Files::new("/public", &public_path)
                     .use_etag(true)
                     .use_last_modified(true),
             )

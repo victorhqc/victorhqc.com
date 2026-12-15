@@ -170,6 +170,7 @@ async fn open_the_catalog(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, _| {
         assert!(window.try_find("create-collection").is_none());
         assert!(window.try_find("position").is_none());
+        assert_eq!(window.find("window-title").value(), Some("victorhqc.com"));
         let heading = window.find("heading");
         assert!(heading.visible());
         assert_eq!(heading.value(), Some("Photo Collections"));
@@ -1635,6 +1636,7 @@ async fn desktop_labels_follow_the_selected_locale_without_translating_catalog_d
     let handle = catalog.open("es-MX", cx).await;
 
     cx.update_window(handle, |_, window, cx| {
+        assert_eq!(window.find("window-title").value(), Some("victorhqc.com"));
         assert_eq!(window.find("heading").value(), Some("Colecciones de fotos"));
         assert_eq!(
             window.find("add-collection").label(),

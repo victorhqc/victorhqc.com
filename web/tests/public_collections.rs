@@ -19,6 +19,27 @@ const DELETED: &str = "INSERT INTO photo_tags (id, tag_id, photo_id)
 
 #[actix_web::test]
 #[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn serve_icons_on_home_and_photography_pages() {
+    let site = Site::start("").await;
+    for path in ["/", "/photography", "/photography/street/street-earlier"] {
+        let page = site.page(path).await;
+        let links = page.attributes("link", "href");
+        for (file, mime) in [
+            ("favicon.svg", "image/svg+xml"),
+            ("favicon.png", "image/png"),
+            ("apple-touch-icon.png", "image/png"),
+        ] {
+            let icon = format!("/public/icons/{file}");
+            let href = links.iter().find(|url| url.starts_with(&icon)).unwrap();
+            let response = site.get(href).await;
+            assert_eq!(response.status(), StatusCode::OK, "{href}");
+            assert_eq!(response.headers()["content-type"], mime);
+        }
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
 async fn remove_deleted_photos_from_active_results() {
     let site = Site::start(&format!(
         "{DELETED} UPDATE photos SET orientation = 'portrait' WHERE id = 'street-later';"

@@ -980,7 +980,7 @@ impl CatalogView {
             .pl_0()
             .child(
                 h_flex().h_full().child(controls).child(
-                    Label::new(self.text("app_title"))
+                    Label::new(crate::app::APP_NAME)
                         .id("window-title")
                         .ml_5()
                         .font_semibold(),
@@ -1023,7 +1023,7 @@ impl CatalogView {
                 Some(heading) => content.child(heading),
                 None => content.child(
                     Label::new(self.text(match self.destination {
-                        Destination::Collections => "app_title",
+                        Destination::Collections => "collections_heading",
                         Destination::Photos => "photos",
                     }))
                     .id("heading")

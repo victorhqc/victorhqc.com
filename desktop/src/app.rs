@@ -8,6 +8,7 @@ use tokio::runtime::{Builder, Runtime};
 
 gpui_kit::actions!(desktop, [Quit]);
 
+pub(crate) const APP_NAME: &str = "victorhqc.com";
 pub const DEFAULT_WINDOW_SIZE: Size<Pixels> = size(px(1032.), px(740.));
 
 pub fn run() -> ExitCode {
@@ -38,7 +39,7 @@ pub fn run() -> ExitCode {
             crate::enable_preferences(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-            let title: SharedString = t!("app_title").into_owned().into();
+            let title = SharedString::from(APP_NAME);
             cx.set_menus([
                 Menu::new(title.clone()).items([MenuItem::action(t!("quit").into_owned(), Quit)])
             ]);
