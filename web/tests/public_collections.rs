@@ -455,6 +455,24 @@ async fn open_a_described_photo_as_text() {
 
 #[actix_web::test]
 #[ignore = "requires the API binary; see DEVELOPMENT.md"]
+async fn omit_unknown_focal_lengths_without_hiding_camera_details() {
+    let site = Site::start(
+        "UPDATE exif_metas SET focal_length = 0, crop_factor = 1 WHERE photo_id != 'street-middle';",
+    )
+    .await;
+    for agent in ["Mozilla/5.0", MOBILE] {
+        for path in ["/", "/photography/street/street-earlier"] {
+            let page = site.page_with_agent(path, agent).await;
+            assert!(page.html.contains("FUJIFILM Test"), "{path}");
+            assert!(!page.html.contains("0mm"), "{path}");
+        }
+        let known = site.page_with_agent(OLD_LINK, agent).await;
+        assert!(known.html.contains("35mm (52.5mm eq)"));
+    }
+}
+
+#[actix_web::test]
+#[ignore = "requires the API binary; see DEVELOPMENT.md"]
 async fn open_a_photo_on_desktop_with_title_and_optional_description() {
     let site = Site::start(DESCRIBED_PHOTO).await;
     for route in ["photography", "one_photo"] {
